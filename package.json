@@ -9,7 +9,8 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p app",
     "build:app": "vite build --config app/vite.config.ts",
     "dev": "npm run build:app && wrangler dev",
-    "deploy": "npm run build:app && wrangler deploy"
+    "deploy": "npm run build:app && wrangler deploy",
+    "pretest": "npm run build:app"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.5.41",
