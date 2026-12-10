@@ -43,7 +43,7 @@ export function App() {
   const [offers, setOffers] = useState<Offer[]>([]);
   const [leads, setLeads] = useState<MyLead[]>([]);
   const [tab, setTab] = useState<Tab>("home");
-  const [taken, setTaken] = useState<string | null>(null);
+  const [taken, setTaken] = useState<{ id: string; fresh: boolean } | null>(null);
   const seenOffer = useRef<string | null>(null);
 
   const refresh = useCallback(async () => {
@@ -84,11 +84,11 @@ export function App() {
         ) : !me ? (
           <p className="muted center">Loading…</p>
         ) : offer ? (
-          <OfferCard offer={offer} onDone={(leadId) => { setTaken(leadId); void refresh(); }} onRefresh={refresh} />
+          <OfferCard offer={offer} onDone={(leadId) => { setTaken({ id: leadId, fresh: true }); void refresh(); }} onRefresh={refresh} />
         ) : taken ? (
-          <TakenLead leadId={taken} onClose={() => setTaken(null)} />
+          <TakenLead leadId={taken.id} fresh={taken.fresh} onClose={() => { setTaken(null); void refresh(); }} />
         ) : tab === "home" ? (
-          <Home me={me} leads={leads} onChange={refresh} onOpen={setTaken} />
+          <Home me={me} leads={leads} onChange={refresh} onOpen={(id) => setTaken({ id, fresh: false })} />
         ) : tab === "results" ? (
           <ResultsView />
         ) : tab === "team" ? (
@@ -154,7 +154,7 @@ function OfferCard({ offer, onDone, onRefresh }: { offer: Offer; onDone: (leadId
         <span className="chip">{offer.source ?? "Form"}</span>
         <span className="chip">{offer.language.toUpperCase()}</span>
       </div>
-      {callWindow && <p className="notice dark">Night lead: take it and call within the time shown, or it goes to another agent.</p>}
+      <p className="small light">{callWindow ? "Night lead: take it and tap Call within the time shown, or it goes to another agent." : "After you take it, your phone opens with the client's number. Tap Call within 5 min, or the lead goes to another agent."}</p>
       {msg && <p className="notice dark">{msg}</p>}
       <div className="offer-actions">
         <button className="gold big" disabled={busy || left === 0} onClick={() => act("accept")}>Take lead</button>
@@ -164,27 +164,76 @@ function OfferCard({ offer, onDone, onRefresh }: { offer: Offer; onDone: (leadId
   );
 }
 
-function TakenLead({ leadId, onClose }: { leadId: string; onClose: () => void }) {
+function TakenLead({ leadId, fresh, onClose }: { leadId: string; fresh: boolean; onClose: () => void }) {
   const [contact, setContact] = useState<{ name: string | null; phone: string | null } | null>(null);
-  useEffect(() => {
-    void api.contact(leadId).then((r) => setContact(r.body));
+  const [called, setCalled] = useState(false);
+  const [lost, setLost] = useState(false);
+  const [logged, setLogged] = useState<string | null>(null);
+  const started = useRef(Date.now());
+  const now = useNow();
+  const tried = useRef(false);
+
+  const dial = useCallback(async (phone: string) => {
+    const r = await api.startCall(leadId);
+    if (r.status !== 200) return setLost(true);
+    setCalled(true);
+    window.location.href = `tel:${phone.replace(/[^0-9+]/g, "")}`;
   }, [leadId]);
+
+  useEffect(() => {
+    void api.contact(leadId).then((r) => {
+      if (r.status === 403) return setLost(true);
+      setContact(r.body);
+      // Fresh accept: open the phone dialer straight away (the phone still asks for one tap to call).
+      if (fresh && r.body.phone && !tried.current) {
+        tried.current = true;
+        void dial(r.body.phone);
+      }
+    });
+  }, [leadId, fresh, dial]);
+
+  const left = Math.max(0, Math.round((started.current + 5 * 60_000 - now) / 1000));
+  const log = async (o: "answered" | "no_answer" | "wrong_number") => {
+    await api.outcome(leadId, o);
+    setLogged(o === "no_answer" ? "Saved. A second call attempt is set in Pipedrive in 2 h." : "Saved in Pipedrive.");
+  };
+
+  if (lost)
+    return (
+      <section className="card">
+        <p className="eyebrow">Lead moved on</p>
+        <h2>The call did not start in time, so this lead went to another agent.</h2>
+        <button className="btn primary" onClick={onClose}>Back</button>
+      </section>
+    );
   return (
     <section className="card">
       <p className="eyebrow">Your lead</p>
       <h2>{contact === null ? "…" : contact.name ?? "Lead"}</h2>
+      {fresh && !called && <p className="notice">Tap Call within {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}, or the lead moves to another agent.</p>}
       <div className="col">
         {contact?.phone && (
-          <a className="btn primary" href={`tel:${contact.phone.replace(/\s/g, "")}`}>
-            <Svg d={Icon.phone} size={18} /> Call {contact.phone}
-          </a>
+          <button className={`btn ${called ? "" : "primary big"}`} onClick={() => dial(contact.phone!)}>
+            <Svg d={Icon.phone} size={18} /> {called ? "Call again" : "Call"} {contact.phone}
+          </button>
         )}
+        {contact && !contact.phone && <p className="small muted">No phone number on this lead – open it in Pipedrive.</p>}
+        {called && !logged && (
+          <>
+            <p className="eyebrow" style={{ marginTop: 8 }}>How did the call go?</p>
+            <div className="segmented three">
+              <button onClick={() => log("answered")}>Answered</button>
+              <button onClick={() => log("no_answer")}>No answer</button>
+              <button onClick={() => log("wrong_number")}>Wrong no.</button>
+            </div>
+          </>
+        )}
+        {logged && <p className="small muted">{logged}</p>}
         <a className="btn" href={pipedriveLeadUrl(leadId)} target="_blank" rel="noreferrer">
           <Svg d={Icon.open} size={18} /> Open in Pipedrive
         </a>
         <button className="btn ghost-dark" onClick={onClose}>Back</button>
       </div>
-      <p className="muted small">Log the call on this lead in Pipedrive (outcome required).</p>
     </section>
   );
 }

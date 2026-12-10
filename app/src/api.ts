@@ -47,6 +47,9 @@ export const api = {
   pushSubscribe: (sub: PushSubscriptionJSON) => call("/api/push/subscribe", { method: "POST", body: JSON.stringify(sub) }),
   pushTest: () => call<{ delivered: number }>("/api/push/test", { method: "POST", body: "{}" }),
   pushStatus: () => call<{ devices: number }>("/api/push/status"),
+  startCall: (leadId: string) => call<{ result: string }>(`/api/leads/${leadId}/call`, { method: "POST", body: "{}" }),
+  outcome: (leadId: string, outcome: "answered" | "no_answer" | "wrong_number") =>
+    call<{ ok: boolean }>(`/api/leads/${leadId}/outcome`, { method: "POST", body: JSON.stringify({ outcome }) }),
   contact: (leadId: string) => call<{ name: string | null; phone: string | null }>(`/api/leads/${leadId}/contact`),
 };
 

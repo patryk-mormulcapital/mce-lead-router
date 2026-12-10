@@ -84,6 +84,8 @@ describe("first scenario through the Worker", () => {
 
     expect(ownerCalls(lead)).toHaveLength(1);
     expect(JSON.parse(ownerCalls(lead)[0]!.body)).toEqual({ owner_id: Number(other.id) });
+    expect(greetingCalls(lead)).toHaveLength(0); // introduced only when the call starts
+    expect((await asAgent(other, `/api/leads/${lead}/call`, { at: T0 + EXCLUSIVE_MS + 45_000 })).status).toBe(200);
     expect(greetingCalls(lead)).toHaveLength(1);
 
     const row = await env.DB.prepare(`SELECT state, owner_agent_id FROM leads WHERE pipedrive_lead_id = ?1`).bind(lead).first();
@@ -127,6 +129,10 @@ describe("first scenario through the Worker", () => {
       asAgent(agent, `/api/offers/${lead}/accept`, { channel: "phone", at: T0 + 10_000 }),
     ]);
     expect([a.status, b.status].sort()).toEqual([200, 409]);
+    await Promise.all([
+      asAgent(agent, `/api/leads/${lead}/call`, { at: T0 + 20_000 }),
+      asAgent(agent, `/api/leads/${lead}/call`, { at: T0 + 20_000 }),
+    ]);
     expect(ownerCalls(lead)).toHaveLength(1);
     expect(greetingCalls(lead)).toHaveLength(1);
   });
@@ -203,6 +209,41 @@ describe("first scenario through the Worker", () => {
     expect(ownerCalls(lead).map((c) => JSON.parse(c.body).owner_id)).toEqual([Number(agent.id), 30170279]);
     expect((await asAgent(other, `/api/offers/${lead}/accept`, { at: open + 31 * 60_000 })).status).toBe(200);
     expect(ownerCalls(lead).map((c) => JSON.parse(c.body).owner_id)).toEqual([Number(agent.id), 30170279, Number(other.id)]);
+    await asAgent(other, `/api/leads/${lead}/call`, { at: open + 32 * 60_000 });
     expect(greetingCalls(lead)).toHaveLength(1);
+  });
+
+  it("daytime: taken but Call not tapped in 5 min -> lead goes to the other agent; late tap refused", async () => {
+    const lead = newLeadId();
+    await sendLead(lead);
+    const first = (await offeredTo(lead))[0]!;
+    const agent = first.agent_id === MARIUSZ.id ? MARIUSZ : DYMITR;
+    const other = agent === MARIUSZ ? DYMITR : MARIUSZ;
+    await asAgent(agent, `/api/offers/${lead}/accept`, { at: T0 + 30_000 });
+    await advance(lead, T0 + 30_000 + 5 * 60_000);
+    expect(ownerCalls(lead).map((c) => JSON.parse(c.body).owner_id)).toEqual([Number(agent.id), 30170279]);
+    expect((await asAgent(agent, `/api/leads/${lead}/call`, { at: T0 + 30_000 + 5 * 60_000 + 1_000 })).status).toBe(403);
+    expect((await asAgent(other, `/api/offers/${lead}/accept`, { at: T0 + 6 * 60_000 })).status).toBe(200);
+    expect((await asAgent(other, `/api/leads/${lead}/call`, { at: T0 + 7 * 60_000 })).status).toBe(200);
+    // later check changes nothing
+    await advance(lead, T0 + 6 * 60_000 + 5 * 60_000);
+    expect(ownerCalls(lead).map((c) => JSON.parse(c.body).owner_id)).toEqual([Number(agent.id), 30170279, Number(other.id)]);
+    expect(greetingCalls(lead)).toHaveLength(1);
+  });
+
+  it("call outcome: done call activity in Pipedrive; no answer adds a second attempt in 2 h; others refused", async () => {
+    const lead = newLeadId();
+    await sendLead(lead);
+    const first = (await offeredTo(lead))[0]!;
+    const agent = first.agent_id === MARIUSZ.id ? MARIUSZ : DYMITR;
+    const other = agent === MARIUSZ ? DYMITR : MARIUSZ;
+    await asAgent(agent, `/api/offers/${lead}/accept`, { at: T0 + 30_000 });
+    expect((await asAgent(other, `/api/leads/${lead}/outcome`, { outcome: "answered" })).status).toBe(403);
+    expect((await asAgent(agent, `/api/leads/${lead}/outcome`, { outcome: "no_answer" })).status).toBe(200);
+    await asAgent(agent, `/api/leads/${lead}/outcome`, { outcome: "no_answer" }); // double tap
+    const acts = calls.filter((c) => c.url.endsWith("/api/v1/activities")).map((c) => JSON.parse(c.body));
+    expect(acts).toHaveLength(2);
+    expect(acts[0]).toMatchObject({ subject: "Call – no answer", type: "call", done: 1, lead_id: lead, user_id: Number(agent.id) });
+    expect(acts[1]).toMatchObject({ subject: "Second call attempt", type: "call", done: 0, lead_id: lead });
   });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { accept, alarm, callCheck, decline, receive, BROADCAST_MS, CALL_WINDOW_MS, EXCLUSIVE_MS, type Effect, type LeadState } from "../src/core";
+import { accept, alarm, callCheck, callStarted, decline, receive, BROADCAST_MS, CALL_TAP_MS, CALL_WINDOW_MS, EXCLUSIVE_MS, type Effect, type LeadState } from "../src/core";
 
 const MARIUSZ = "35093978";
 const DYMITR = "33817340";
@@ -52,6 +52,11 @@ describe("first scenario: agent 1 lets it expire, agent 2 accepts, owner set onc
     // The broadcast alarm may still fire (it was set before the accept): nothing must change.
     const r3 = j.add(alarm(s, { at: T0 + EXCLUSIVE_MS + BROADCAST_MS, candidates: [MARIUSZ, DYMITR], oncallId: PATRYK }));
     expect(r3.effects).toEqual([]);
+    expect(j.count("trigger_greeting")).toBe(0); // client is introduced only once the call starts
+
+    // Dymitr taps "Call" (twice – the second tap changes nothing).
+    s = j.add(callStarted(s, { agentId: DYMITR, at: T0 + EXCLUSIVE_MS + 60_000 })).state;
+    j.add(callStarted(s, { agentId: DYMITR, at: T0 + EXCLUSIVE_MS + 70_000 }));
 
     expect(j.count("set_owner")).toBe(1);
     expect(j.count("trigger_greeting")).toBe(1);
@@ -95,6 +100,7 @@ describe("no double assignment, no double greeting", () => {
     const b = j.add(accept(s, { agentId: MARIUSZ, at: T0 + 10_000, channel: "phone" }));
     expect(a.reply).toBe("accepted");
     expect(b.reply).toBe("already_taken");
+    j.add(callStarted(s, { agentId: MARIUSZ, at: T0 + 20_000 }));
     expect(j.count("set_owner")).toBe(1);
     expect(j.count("trigger_greeting")).toBe(1);
   });
@@ -239,10 +245,12 @@ describe("night leads: 30 minutes to take and call, otherwise the lead moves on"
     expect(ofType(r.effects, "set_owner")).toEqual([{ type: "set_owner", agentId: PATRYK }]);
     expect(ofType(r.effects, "notify_offer").map((e) => e.agentId)).toEqual([DYMITR]);
 
-    // Dymitr takes it: daytime rules, introduced at once, one greeting in total.
+    // Dymitr takes it: daytime rules (5 min to tap Call), introduced when he calls.
     const d = accept(r.state, { agentId: DYMITR, at: NINE + CALL_WINDOW_MS + 60_000, channel: "app" });
     expect(ofType(d.effects, "set_owner")).toEqual([{ type: "set_owner", agentId: DYMITR }]);
-    expect(ofType(d.effects, "trigger_greeting")).toEqual([{ type: "trigger_greeting", agentId: DYMITR }]);
+    expect(d.state.callDeadline).toBe(NINE + CALL_WINDOW_MS + 60_000 + CALL_TAP_MS);
+    const call = callStarted(d.state, { agentId: DYMITR, at: NINE + CALL_WINDOW_MS + 90_000 });
+    expect(ofType(call.effects, "trigger_greeting")).toEqual([{ type: "trigger_greeting", agentId: DYMITR }]);
   });
 
   it("nobody takes it in 30 minutes: normal broadcast, then on-call", () => {
@@ -253,10 +261,56 @@ describe("night leads: 30 minutes to take and call, otherwise the lead moves on"
     expect(o.state.ownerId).toBe(PATRYK);
   });
 
-  it("daytime leads keep the old behaviour: greeting at acceptance, no call check", () => {
+});
+
+describe("daytime leads: tap Call within 5 minutes of taking the lead (Patryk, 10.12.2026)", () => {
+  const c = [MARIUSZ, DYMITR, RENATA];
+  const taken = () => {
     const s = receive(null, { leadId: LEAD, at: T0, candidates: c, oncallId: PATRYK }).state;
-    const a = accept(s, { agentId: MARIUSZ, at: T0 + 60_000, channel: "app" });
-    expect(ofType(a.effects, "trigger_greeting")).toHaveLength(1);
-    expect(a.state.callDeadline).toBeUndefined();
+    return accept(s, { agentId: MARIUSZ, at: T0 + 60_000, channel: "app" });
+  };
+
+  it("accept: owner set, no greeting yet, 5-minute call deadline", () => {
+    const a = taken();
+    expect(ofType(a.effects, "set_owner")).toEqual([{ type: "set_owner", agentId: MARIUSZ }]);
+    expect(ofType(a.effects, "trigger_greeting")).toHaveLength(0);
+    expect(a.state.callDeadline).toBe(T0 + 60_000 + CALL_TAP_MS);
+    expect(ofType(a.effects, "set_alarm").at(-1)?.at).toBe(T0 + 60_000 + CALL_TAP_MS);
+  });
+
+  it("tap Call in time: call confirmed, greeting once, later check does nothing", () => {
+    const a = taken();
+    const t = callStarted(a.state, { agentId: MARIUSZ, at: T0 + 90_000 });
+    expect(t.reply).toBe("accepted");
+    expect(t.state.callConfirmed).toBe(true);
+    expect(ofType(t.effects, "trigger_greeting")).toEqual([{ type: "trigger_greeting", agentId: MARIUSZ }]);
+    const late = callCheck(t.state, { at: T0 + 60_000 + CALL_TAP_MS, callFound: false, candidates: c, oncallId: PATRYK });
+    expect(late.effects).toEqual([]);
+    expect(late.state.ownerId).toBe(MARIUSZ);
+  });
+
+  it("no tap and no call in Pipedrive after 5 minutes: the lead goes to the other agents", () => {
+    const a = taken();
+    const r = callCheck(a.state, { at: T0 + 60_000 + CALL_TAP_MS, callFound: false, candidates: c, oncallId: PATRYK });
+    expect(r.state.status).toBe("broadcast");
+    expect(r.state.reclaimedFrom).toEqual([MARIUSZ]);
+    expect(ofType(r.effects, "notify_offer").map((e) => e.agentId)).toEqual([DYMITR, RENATA]);
+    // A tap after the lead moved on is ignored.
+    expect(callStarted(r.state, { agentId: MARIUSZ, at: T0 + 60_000 + CALL_TAP_MS + 5_000 }).reply).toBe("ignored");
+  });
+
+  it("a call logged in Pipedrive (without the app) also counts", () => {
+    const a = taken();
+    const r = callCheck(a.state, { at: T0 + 60_000 + CALL_TAP_MS, callFound: true, candidates: c, oncallId: PATRYK });
+    expect(r.state.callConfirmed).toBe(true);
+    expect(r.state.ownerId).toBe(MARIUSZ);
+  });
+
+  it("only the owner can start the call; on-call has no deadline", () => {
+    const a = taken();
+    expect(callStarted(a.state, { agentId: DYMITR, at: T0 + 90_000 }).reply).toBe("ignored");
+    const o = receive(null, { leadId: LEAD, at: T0, candidates: [], oncallId: PATRYK });
+    expect(o.state.callDeadline).toBeUndefined();
+    expect(callStarted(o.state, { agentId: PATRYK, at: T0 + 1_000 }).reply).toBe("accepted");
   });
 });
