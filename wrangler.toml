@@ -15,6 +15,7 @@ not_found_handling = "single-page-application"
 [vars]
 ONCALL_AGENT_ID = "30170279"   # Patryk
 PIPEDRIVE_API_BASE = "https://mormulcapitalestates.pipedrive.com/api/v1"
+AGENT_COMMISSION_FIELD = "240f859d2877197c16dac263b04d4edd1fadb757" # Pipedrive deal field "Agent commission (EUR)"
 ALLOW_TEST_CLOCK = "0"
 ACCESS_TEAM_DOMAIN = "mormulcapital.cloudflareaccess.com"
 ACCESS_AUD = "8193e1eb90e213824d8b65ac7c91d59708ab4a5afdc653d8f6a2ade5efb96046"   # Access app "MCE Agent"
