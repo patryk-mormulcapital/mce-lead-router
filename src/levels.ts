@@ -18,9 +18,10 @@ export interface DeskConfig {
   desk: string;
   levels: Record<Level, LevelRule>;
   minQualifiedRate: number; // Qualified / all pool leads, spam included
-  minFastFirstAttemptRate: number; // first attempt <= 60 min in schedule
+  minFastFirstAttemptRate: number; // share of leads called right after taking (night: within 30 min from 9:00); automatic call to the client after accept is planned
   maxDealsWithoutNextStep: number; // open deals with no next step for > 7 days
   noReservationDaysLimit: number; // L1: no reservation in this many days -> end-of-cooperation review
+  noReservationCountFrom: string; // the 90-day count starts no earlier than this date
 }
 
 export const PL_DESK: DeskConfig = {
@@ -31,9 +32,10 @@ export const PL_DESK: DeskConfig = {
     L3: { leadsMin: 80, leadsMax: 110, minReservationsPerQuarter: 6, minCompanyShare: 0.5 },
   },
   minQualifiedRate: 0.15,
-  minFastFirstAttemptRate: 0.8,
+  minFastFirstAttemptRate: 1,
   maxDealsWithoutNextStep: 0,
   noReservationDaysLimit: 90,
+  noReservationCountFrom: "2027-01-04", // same start for all current PL agents
 };
 
 /** Monthly pool: level cap scaled by scheduled hours (weighted by when leads arrive) against a 40 h base. */
@@ -76,7 +78,7 @@ export function reviewQuarter(cfg: DeskConfig, r: QuarterResult, opts: { calibra
 
   const conditions: [boolean, string][] = [
     [qualifiedRate >= cfg.minQualifiedRate, `Qualified ${(qualifiedRate * 100).toFixed(1)}% < ${cfg.minQualifiedRate * 100}%`],
-    [r.fastFirstAttemptRate >= cfg.minFastFirstAttemptRate, `first attempt <= 60 min ${(r.fastFirstAttemptRate * 100).toFixed(0)}% < ${cfg.minFastFirstAttemptRate * 100}%`],
+    [r.fastFirstAttemptRate >= cfg.minFastFirstAttemptRate, `first call right after taking ${(r.fastFirstAttemptRate * 100).toFixed(0)}% < ${cfg.minFastFirstAttemptRate * 100}%`],
     [r.dealsWithoutNextStep <= cfg.maxDealsWithoutNextStep, `${r.dealsWithoutNextStep} deals without next step > 7 days`],
   ];
   for (const [ok, why] of conditions) if (!ok) reasons.push(why);

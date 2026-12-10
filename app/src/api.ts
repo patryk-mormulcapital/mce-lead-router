@@ -7,6 +7,23 @@ export interface Me {
   schedule: Slot[];
   absences: Absence[];
 }
+export interface Totals { reservations: number; companyReservations: number; volume: number; volumeMissing: number; estCommission: number; exactCount: number }
+export interface Results {
+  today: string;
+  year: Totals & { label: string };
+  quarter: Totals & { label: string };
+  level: { level: "L1" | "L2" | "L3"; validFrom: string; minReservations: number; companyNeeded: number; leadsPerMonth: string; minQualifiedRate: number; noReservation: { days: number; limit: number } | null } | null;
+  showCommission: boolean;
+}
+export interface Team {
+  quarterLabel: string;
+  ranking: { name: string; me: boolean; reservationsQuarter: number; volumeQuarter: number; reservationsYear: number }[];
+  contest: null | {
+    name: string; ends: string; rules: string | null;
+    team: { reservations: number; volume: number; minReservations: number | null; minVolume: number | null };
+    standings: { name: string; me: boolean; reservations: number; volume: number }[];
+  };
+}
 export interface MyLead { id: string; source: string | null; language: string; assigned_at: number }
 
 async function call<T>(path: string, init?: RequestInit): Promise<{ status: number; body: T }> {
@@ -24,6 +41,8 @@ export const api = {
   saveSchedule: (slots: { weekday: number; startMin: number; endMin: number }[]) => call("/api/me/schedule", { method: "PUT", body: JSON.stringify({ slots }) }),
   addAbsence: (fromDate: string, toDate: string, reason: string) => call("/api/me/absences", { method: "POST", body: JSON.stringify({ fromDate, toDate, reason }) }),
   removeAbsence: (id: number) => call(`/api/me/absences/${id}`, { method: "DELETE" }),
+  results: () => call<Results>("/api/me/results"),
+  team: () => call<Team>("/api/team"),
   pushKey: () => call<{ publicKey: string }>("/api/push/key"),
   pushSubscribe: (sub: PushSubscriptionJSON) => call("/api/push/subscribe", { method: "POST", body: JSON.stringify(sub) }),
   pushTest: () => call<{ delivered: number }>("/api/push/test", { method: "POST", body: "{}" }),

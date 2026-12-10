@@ -3,7 +3,7 @@
   "short_name": "MCE Agent",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#F8F1DE",
+  "background_color": "#1C3F23",
   "theme_color": "#1C3F23",
   "icons": [
     { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
