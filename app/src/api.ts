@@ -7,12 +7,12 @@ export interface Me {
   schedule: Slot[];
   absences: Absence[];
 }
-export interface Totals { reservations: number; companyReservations: number; volume: number; volumeMissing: number; estCommission: number }
+export interface Totals { reservations: number; companyReservations: number; volume: number; volumeMissing: number; estCommission: number; exactCount: number }
 export interface Results {
   today: string;
   year: Totals & { label: string };
   quarter: Totals & { label: string };
-  level: { level: "L1" | "L2" | "L3"; validFrom: string; minReservations: number; companyNeeded: number; leadsPerMonth: string; minQualifiedRate: number } | null;
+  level: { level: "L1" | "L2" | "L3"; validFrom: string; minReservations: number; companyNeeded: number; leadsPerMonth: string; minQualifiedRate: number; noReservation: { days: number; limit: number } | null } | null;
   showCommission: boolean;
 }
 export interface Team {

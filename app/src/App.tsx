@@ -264,8 +264,9 @@ function ResultsView() {
         <div className="hero-grid">
           <div><p className="kpi light">{r.year.reservations}</p><p className="small light">sales</p></div>
           <div><p className="kpi light">{eur(r.year.volume)}</p><p className="small light">volume</p></div>
-          {r.showCommission && <div><p className="kpi gold-text">{eur(r.year.estCommission)}</p><p className="small light">est. commission</p></div>}
+          {r.showCommission && <div><p className="kpi gold-text">{eur(r.year.estCommission)}</p><p className="small light">{r.year.exactCount === r.year.reservations && r.year.reservations > 0 ? "commission" : "est. commission"}</p></div>}
         </div>
+        {r.showCommission && r.year.exactCount > 0 && r.year.exactCount < r.year.reservations && <p className="tiny light">Commission confirmed for {r.year.exactCount} of {r.year.reservations} sales, the rest estimated</p>}
         {r.year.volumeMissing > 0 && <p className="tiny light">{r.year.volumeMissing} sale(s) without a purchase price in Pipedrive</p>}
       </section>
       <section className="card">
@@ -278,7 +279,7 @@ function ResultsView() {
           {lv && <span className={`level ${lv.level}`}>{lv.level}</span>}
         </div>
         {target > 0 && <div className="bar"><div style={{ width: `${pct}%` }} /></div>}
-        {r.showCommission && <p className="small muted">Estimated commission this quarter: <strong>{eur(q.estCommission)}</strong></p>}
+        {r.showCommission && <p className="small muted">{q.exactCount === q.reservations && q.reservations > 0 ? "Commission" : "Estimated commission"} this quarter: <strong>{eur(q.estCommission)}</strong></p>}
       </section>
       {lv && (
         <section className="card">
@@ -290,7 +291,10 @@ function ResultsView() {
             <li>First call attempt within 60 min for 80% of leads</li>
             <li>No deal without a next step for more than 7 days</li>
           </ul>
-          <p className="tiny muted">Estimated commission = your share of the expected MCE commission; the final amount follows the invoice.</p>
+          {lv.noReservation && (
+            <p className="small muted">Days since last sale: <strong>{lv.noReservation.days}</strong> / {lv.noReservation.limit}</p>
+          )}
+          <p className="tiny muted">Estimated commission = 40% of the MCE commission for company leads, 60% for your own clients. It is replaced by the exact amount once it is entered after the reservation.</p>
         </section>
       )}
     </>

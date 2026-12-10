@@ -22,7 +22,8 @@ export interface Reservation {
   date: string; // YYYY-MM-DD
   volume: number | null; // purchase price, EUR
   company: boolean; // company lead (counts to the company-lead share of L2/L3 targets)
-  estCommission: number | null; // agent's estimated share, EUR
+  estCommission: number | null; // agent's share, EUR: exact when entered on the deal, else estimate
+  exact?: boolean; // true when the amount comes from the deal's agent-commission field
 }
 
 const money = (v: unknown): number | null => {
@@ -47,12 +48,15 @@ export async function fetchReservations(env: Env, ownerId: string): Promise<Rese
       if (typeof date !== "string" || EXCLUDED_DEALS.has(d.id)) continue;
       const src = typeof cf[F.leadSourceType] === "number" ? (cf[F.leadSourceType] as number) : 146;
       const base = money(cf[F.netCommission]) ?? (typeof d.value === "number" ? d.value : null);
+      // Exact agent commission, entered on the deal after the reservation (field key in AGENT_COMMISSION_FIELD).
+      const exactValue = env.AGENT_COMMISSION_FIELD ? money(cf[env.AGENT_COMMISSION_FIELD]) : null;
       out.push({
         dealId: d.id,
         date: date.slice(0, 10),
         volume: money(cf[F.purchasePrice]),
         company: src === 146,
-        estCommission: base === null ? null : Math.round(base * (SHARE[src] ?? 0.4)),
+        estCommission: exactValue ?? (base === null ? null : Math.round(base * (SHARE[src] ?? 0.4))),
+        exact: exactValue !== null,
       });
     }
     cursor = body.additional_data?.next_cursor ?? undefined;
@@ -75,12 +79,24 @@ export async function cachedReservations(env: Env, ownerId: string, now = Date.n
   }
 }
 
+/**
+ * Days without a reservation for the L1 90-day rule. Counted from the later of the last
+ * reservation and the desk's count start (4.01.2027 for all current PL agents).
+ */
+export function daysWithoutReservation(list: Reservation[], today: string, countFrom: string): number {
+  const last = list.reduce((m, r) => (r.date > m ? r.date : m), "");
+  const from = last > countFrom ? last : countFrom;
+  if (today < from) return 0;
+  return Math.round((Date.parse(today) - Date.parse(from)) / 86_400_000);
+}
+
 export interface Totals {
   reservations: number;
   companyReservations: number;
   volume: number;
   volumeMissing: number; // reservations without a purchase price
   estCommission: number;
+  exactCount: number; // reservations whose commission is exact, not estimated
 }
 
 export function totals(list: Reservation[], from: string, to: string): Totals {
@@ -91,6 +107,7 @@ export function totals(list: Reservation[], from: string, to: string): Totals {
     volume: inRange.reduce((s, r) => s + (r.volume ?? 0), 0),
     volumeMissing: inRange.filter((r) => r.volume === null).length,
     estCommission: inRange.reduce((s, r) => s + (r.estCommission ?? 0), 0),
+    exactCount: inRange.filter((r) => r.exact).length,
   };
 }
 

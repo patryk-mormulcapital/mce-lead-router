@@ -8,6 +8,8 @@ export interface Env {
   ALLOW_TEST_CLOCK: string;
   ROUTER_SECRET: string;
   PIPEDRIVE_TOKEN?: string;
+  /** Pipedrive deal field key with the exact agent commission (EUR); empty = estimates only. */
+  AGENT_COMMISSION_FIELD?: string;
   GREETING_WEBHOOK_URL?: string;
   OFFER_WEBHOOK_URL?: string;
   ONCALL_WEBHOOK_URL?: string;

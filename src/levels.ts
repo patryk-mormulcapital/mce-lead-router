@@ -21,6 +21,7 @@ export interface DeskConfig {
   minFastFirstAttemptRate: number; // first attempt <= 60 min in schedule
   maxDealsWithoutNextStep: number; // open deals with no next step for > 7 days
   noReservationDaysLimit: number; // L1: no reservation in this many days -> end-of-cooperation review
+  noReservationCountFrom: string; // the 90-day count starts no earlier than this date
 }
 
 export const PL_DESK: DeskConfig = {
@@ -34,6 +35,7 @@ export const PL_DESK: DeskConfig = {
   minFastFirstAttemptRate: 0.8,
   maxDealsWithoutNextStep: 0,
   noReservationDaysLimit: 90,
+  noReservationCountFrom: "2027-01-04", // same start for all current PL agents
 };
 
 /** Monthly pool: level cap scaled by scheduled hours (weighted by when leads arrive) against a 40 h base. */

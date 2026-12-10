@@ -6,6 +6,8 @@ const deals: Record<string, unknown[]> = {
   "35093978": [
     // company lead, reservation this quarter, net commission 30 000 -> 40% = 12 000
     { id: 501, value: 25_000, custom_fields: { a445f642a1cf410f59ff4f77fa1c452d81c0f129: "2026-11-20", c2aa22a0bffac462585a9edccb17f4cbe9c24e4b: { value: 600_000, currency: "EUR" }, "309b88f98172851f468760ceb8a3d545237f4395": 146, "084a92709299f20a0e14cf59995811f0a9bf8793": { value: 30_000, currency: "EUR" } } },
+    // own client, exact agent commission entered after the reservation: 9 000 replaces the 60% estimate
+    { id: 503, value: 20_000, custom_fields: { a445f642a1cf410f59ff4f77fa1c452d81c0f129: "2026-10-15", "309b88f98172851f468760ceb8a3d545237f4395": 147, agentcommission0: { value: 9_000, currency: "EUR" } } },
     // no reservation date: not counted
     { id: 502, value: 10_000, custom_fields: {} },
   ],
@@ -42,7 +44,7 @@ describe("results and team", () => {
   it("my results: reservations, volume and my estimated share", async () => {
     const r = (await (await get("/api/me/results")).json()) as Record<string, any>;
     if (r.today < "2026-10-01" || r.today > "2026-12-31") return; // figures below are for Q4 2026
-    expect(r.quarter).toMatchObject({ reservations: 1, companyReservations: 1, volume: 600_000, estCommission: 12_000 });
+    expect(r.quarter).toMatchObject({ reservations: 2, companyReservations: 1, volume: 600_000, volumeMissing: 1, estCommission: 21_000, exactCount: 1 });
     expect(r.level).toMatchObject({ level: "L1", minReservations: 1, companyNeeded: 0 });
   });
 

@@ -12,7 +12,7 @@ import type { Channel } from "./core";
 import type { Env } from "./env";
 import { loadAgents } from "./lead-router";
 import { pushToAgent, vapid } from "./push";
-import { cachedReservations, periods, totals } from "./results";
+import { cachedReservations, periods, totals, daysWithoutReservation } from "./results";
 import { PL_DESK, type Level } from "./levels";
 
 export { LeadRouter } from "./lead-router";
@@ -202,6 +202,9 @@ app.get("/api/me/results", async (c) => {
           companyNeeded: Math.ceil(rule.minReservationsPerQuarter * rule.minCompanyShare),
           leadsPerMonth: `${rule.leadsMin}–${rule.leadsMax}`,
           minQualifiedRate: PL_DESK.minQualifiedRate,
+          noReservation: lv.level === "L1" && today >= PL_DESK.noReservationCountFrom
+            ? { days: daysWithoutReservation(list, today, PL_DESK.noReservationCountFrom), limit: PL_DESK.noReservationDaysLimit }
+            : null,
         }
       : null,
     // Own estimated share only; never other agents' commission.
