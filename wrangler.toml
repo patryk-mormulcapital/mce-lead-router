@@ -26,7 +26,7 @@ class_name = "LeadRouter"
 
 [[migrations]]
 tag = "v1"
-new_classes = ["LeadRouter"]
+new_sqlite_classes = ["LeadRouter"]   # SQLite-backed: works on the Workers Free and Paid plans
 
 [[d1_databases]]
 binding = "DB"
