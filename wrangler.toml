@@ -5,6 +5,7 @@ compatibility_flags = ["nodejs_compat"]
 # Production address (needs the zone mormulcapital.com in this Cloudflare account).
 routes = [{ pattern = "agent.mormulcapital.com", custom_domain = true }]
 workers_dev = false   # only reachable through agent.mormulcapital.com (behind Cloudflare Access)
+preview_urls = false
 
 # Agent app (React PWA) built into ./dist; API routes fall through to the Worker.
 [assets]

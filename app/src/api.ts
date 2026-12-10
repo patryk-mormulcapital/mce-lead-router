@@ -24,6 +24,10 @@ export const api = {
   saveSchedule: (slots: { weekday: number; startMin: number; endMin: number }[]) => call("/api/me/schedule", { method: "PUT", body: JSON.stringify({ slots }) }),
   addAbsence: (fromDate: string, toDate: string, reason: string) => call("/api/me/absences", { method: "POST", body: JSON.stringify({ fromDate, toDate, reason }) }),
   removeAbsence: (id: number) => call(`/api/me/absences/${id}`, { method: "DELETE" }),
+  pushKey: () => call<{ publicKey: string }>("/api/push/key"),
+  pushSubscribe: (sub: PushSubscriptionJSON) => call("/api/push/subscribe", { method: "POST", body: JSON.stringify(sub) }),
+  pushTest: () => call<{ delivered: number }>("/api/push/test", { method: "POST", body: "{}" }),
+  pushStatus: () => call<{ devices: number }>("/api/push/status"),
   contact: (leadId: string) => call<{ name: string | null; phone: string | null }>(`/api/leads/${leadId}/contact`),
 };
 

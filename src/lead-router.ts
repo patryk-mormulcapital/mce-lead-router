@@ -7,6 +7,7 @@ import { DurableObject } from "cloudflare:workers";
 import { accept, alarm, callCheck, decline, receive, type Channel, type Effect, type LeadState, type Result } from "./core";
 import { candidates, nextSlotStart, type AgentSnapshot } from "./eligibility";
 import type { Env } from "./env";
+import { pushToAgent } from "./push";
 
 interface Meta {
   leadId: string;
@@ -141,9 +142,18 @@ export class LeadRouter extends DurableObject<Env> {
         case "clear_alarm":
           await this.ctx.storage.deleteAlarm();
           break;
-        case "notify_offer":
-          await postHook(this.env.OFFER_WEBHOOK_URL, { leadId: s.leadId, agentId: e.agentId, offerId: e.offerId, phase: e.phase, expiresAt: e.expiresAt });
+        case "notify_offer": {
+          const minutes = Math.max(1, Math.round((e.expiresAt - at) / 60_000));
+          const delivered = await pushToAgent(this.env.DB, e.agentId, {
+            title: e.phase === "exclusive" ? "New lead for you" : "Open lead – first to take it",
+            body: `${meta.source ?? "Form"} · ${meta.language.toUpperCase()} · ${minutes} min to take it`,
+            url: "/",
+            tag: s.leadId,
+            ttlSeconds: Math.round((e.expiresAt - at) / 1000),
+          }).catch(() => 0);
+          await postHook(this.env.OFFER_WEBHOOK_URL, { leadId: s.leadId, agentId: e.agentId, offerId: e.offerId, phase: e.phase, expiresAt: e.expiresAt, pushDelivered: delivered });
           break;
+        }
         case "cancel_offer":
           break; // the app polls offers; push "withdrawn" comes with stage 3
         case "alert_oncall":

@@ -11,6 +11,7 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 import type { Channel } from "./core";
 import type { Env } from "./env";
 import { loadAgents } from "./lead-router";
+import { pushToAgent, vapid } from "./push";
 
 export { LeadRouter } from "./lead-router";
 
@@ -171,6 +172,30 @@ app.get("/api/me/leads", async (c) => {
     .bind(c.get("agentId"), Date.now() - 14 * 86_400_000)
     .all();
   return c.json({ leads: results });
+});
+
+app.get("/api/push/key", async (c) => c.json({ publicKey: (await vapid(c.env.DB)).publicKey }));
+
+app.post("/api/push/subscribe", async (c) => {
+  const b = await c.req.json<{ endpoint?: string; keys?: { p256dh?: string; auth?: string } }>().catch(() => ({}) as { endpoint?: string; keys?: { p256dh?: string; auth?: string } });
+  if (!b.endpoint?.startsWith("https://") || !b.keys?.p256dh || !b.keys?.auth) return c.json({ error: "subscription" }, 400);
+  await c.env.DB.prepare(
+    `INSERT INTO push_subscriptions (agent_id, endpoint, keys, created_at) VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT(endpoint) DO UPDATE SET agent_id = ?1, keys = ?3, created_at = ?4`,
+  )
+    .bind(c.get("agentId"), b.endpoint, JSON.stringify({ p256dh: b.keys.p256dh, auth: b.keys.auth }), Date.now())
+    .run();
+  return c.json({ ok: true });
+});
+
+app.post("/api/push/test", async (c) => {
+  const n = await pushToAgent(c.env.DB, c.get("agentId"), { title: "MCE Agent", body: "Test: notifications work on this phone.", url: "/", tag: "test", ttlSeconds: 120 });
+  return c.json({ delivered: n });
+});
+
+app.get("/api/push/status", async (c) => {
+  const row = await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM push_subscriptions WHERE agent_id = ?1`).bind(c.get("agentId")).first<{ n: number }>();
+  return c.json({ devices: row?.n ?? 0 });
 });
 
 /** Client name and phone, read live from Pipedrive and only for the lead's owner (nothing stored). */
