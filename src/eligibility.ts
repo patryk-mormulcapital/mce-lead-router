@@ -4,6 +4,10 @@
  */
 import { rankByPool } from "./rotation";
 
+/** Service window of the PL desk (decided 10.12.2026): leads are offered only 9:00-20:00 Madrid, every day. */
+export const SERVICE_START_MIN = 9 * 60;
+export const SERVICE_END_MIN = 20 * 60;
+
 export interface AgentSnapshot {
   id: string;
   languages: string[];
@@ -42,6 +46,7 @@ export function isEligible(a: AgentSnapshot, language: string, at: number): bool
   if (!a.languages.includes(language)) return false;
   if (a.overdueLimit !== null && a.overdueCount > a.overdueLimit) return false;
   const { weekday, minutes, date } = madridClock(at);
+  if (minutes < SERVICE_START_MIN || minutes >= SERVICE_END_MIN) return false;
   if (a.absences.some((x) => x.fromDate <= date && date <= x.toDate)) return false;
   return a.schedule.some(
     (s) => s.weekday === weekday && s.startMin <= minutes && minutes < s.endMin && s.validFrom <= date && (s.validTo === null || date <= s.validTo),
@@ -71,7 +76,10 @@ export function nextSlotStart(agents: AgentSnapshot[], language: string, at: num
       if (a.absences.some((x) => x.fromDate <= date && date <= x.toDate)) continue;
       for (const s of a.schedule) {
         if (s.weekday !== weekday || s.validFrom > date || (s.validTo !== null && date > s.validTo)) continue;
-        const start = madridTime(date, s.startMin);
+        const startMin = Math.max(s.startMin, SERVICE_START_MIN);
+        if (startMin >= Math.min(s.endMin, SERVICE_END_MIN)) continue;
+        // Already inside today's slot (e.g. queued at 8:00, slot 0:00-24:00): next chance is the window opening.
+        const start = madridTime(date, startMin);
         if (start > at && (best === null || start < best)) best = start;
       }
     }

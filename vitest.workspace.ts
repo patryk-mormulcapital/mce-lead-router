@@ -25,6 +25,7 @@ export default [
                 GREETING_WEBHOOK_URL: "https://hooks.test/greeting",
                 OFFER_WEBHOOK_URL: "https://hooks.test/offer",
                 ONCALL_WEBHOOK_URL: "https://hooks.test/oncall",
+                CLIENT_ACK_WEBHOOK_URL: "https://hooks.test/ack",
               },
             },
           },

@@ -6,7 +6,9 @@ Go-live: Monday 4.01.2027. Agents: Dymitr, Mariusz, Renata and Patryk (pool 25 +
 
 ## How a lead flows
 
-Exclusive offer 5 min to the agent furthest behind their monthly pool (`src/rotation.ts`) → broadcast 5 min to the other eligible agents → on-call (Patryk). The owner is set in Pipedrive and the client greeting is triggered only after acceptance, each at most once.
+Service window 9:00–20:00 Madrid, every day. Night leads (and leads with nobody scheduled) wait in the queue; the client gets a neutral acknowledgement at once (`CLIENT_ACK_WEBHOOK_URL`). When the window opens the first agent has 30 min to take the lead and log a call in Pipedrive; the router checks every 5 min. Call found → the client gets the agent introduction. No call by the deadline → the lead is taken back (agreed exception) and offered to the others for 5 min, then on-call.
+
+Daytime: Exclusive offer 5 min to the agent furthest behind their monthly pool (`src/rotation.ts`) → broadcast 5 min to the other eligible agents → on-call (Patryk). The owner is set in Pipedrive and the client greeting is triggered only after acceptance, each at most once.
 
 ## Layout
 
@@ -37,7 +39,7 @@ Before deploying (stage 3): verify the Cloudflare Access JWT (`cf-access-jwt-ass
 
 ```bash
 npm install
-npm test            # 38 tests: core + worker (local D1 and Durable Object, no network)
+npm test            # 48 tests: core + worker (local D1 and Durable Object, no network)
 npm run typecheck
 ```
 

@@ -51,3 +51,18 @@ describe("schedules", () => {
     expect(madridTime("2027-01-04", 600)).toBe(Date.parse("2027-01-04T10:00:00+01:00"));
   });
 });
+
+describe("service window 9:00-20:00", () => {
+  const allDay = [1, 2, 3, 4, 5, 6, 7].map((weekday) => ({ weekday, startMin: 0, endMin: 1440, validFrom: "2027-01-01", validTo: null }));
+
+  it("an agent available all night gets no offer at 22:00 or 8:59", () => {
+    const a = agent({ schedule: allDay });
+    expect(candidates([a], "pl", Date.parse("2027-01-12T22:00:00+01:00"))).toEqual([]);
+    expect(candidates([a], "pl", Date.parse("2027-01-13T08:59:00+01:00"))).toEqual([]);
+    expect(candidates([a], "pl", Date.parse("2027-01-13T09:00:00+01:00"))).toEqual(["a"]);
+  });
+
+  it("a lead at 23:10 waits for 9:00 the next morning", () => {
+    expect(nextSlotStart([agent({ schedule: allDay })], "pl", Date.parse("2027-01-12T23:10:00+01:00"))).toBe(Date.parse("2027-01-13T09:00:00+01:00"));
+  });
+});

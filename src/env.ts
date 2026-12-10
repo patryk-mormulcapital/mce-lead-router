@@ -11,4 +11,5 @@ export interface Env {
   GREETING_WEBHOOK_URL?: string;
   OFFER_WEBHOOK_URL?: string;
   ONCALL_WEBHOOK_URL?: string;
+  CLIENT_ACK_WEBHOOK_URL?: string;
 }

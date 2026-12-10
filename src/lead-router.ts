@@ -4,7 +4,7 @@
  * accept wins and duplicate webhooks land on the same state.
  */
 import { DurableObject } from "cloudflare:workers";
-import { accept, alarm, decline, receive, type Channel, type Effect, type LeadState, type Result } from "./core";
+import { accept, alarm, callCheck, decline, receive, type Channel, type Effect, type LeadState, type Result } from "./core";
 import { candidates, nextSlotStart, type AgentSnapshot } from "./eligibility";
 import type { Env } from "./env";
 
@@ -85,6 +85,12 @@ export class LeadRouter extends DurableObject<Env> {
     const { state, meta, pending } = await this.load();
     if (pending) await this.flushPending(pending, at, meta?.leadId ?? "");
     if (!state || !meta) return;
+    if (state.status === "assigned" && state.callDeadline !== undefined && !state.callConfirmed && state.ownerId) {
+      const callFound = await hasCallSince(this.env, state.leadId, state.ownerId, state.assignedAt ?? state.receivedAt);
+      const { candidates: c } = await this.pool(meta.language, at);
+      await this.commit(callCheck(state, { at, callFound, candidates: c, oncallId: this.env.ONCALL_AGENT_ID }), at, meta);
+      return;
+    }
     const result = alarm(state, { at, ...(await this.pool(meta.language, at)), oncallId: this.env.ONCALL_AGENT_ID });
     await this.commit(result, at, meta);
   }
@@ -144,7 +150,12 @@ export class LeadRouter extends DurableObject<Env> {
           await postHook(this.env.ONCALL_WEBHOOK_URL, { leadId: s.leadId, reason: e.reason });
           break;
         case "set_owner":
-          pending.ownerAgentId = e.agentId;
+          pending.ownerAgentId = e.agentId; // latest owner wins if the lead was taken back
+          break;
+        case "client_ack":
+          await postHook(this.env.CLIENT_ACK_WEBHOOK_URL, { leadId: s.leadId, nextContactAt: e.nextContactAt });
+          break;
+        case "check_call":
           break;
         case "trigger_greeting":
           pending.greetingAgentId = e.agentId;
@@ -196,6 +207,25 @@ async function setPipedriveOwner(env: Env, leadId: string, agentId: string): Pro
       body: JSON.stringify({ owner_id: Number(agentId) }),
     });
     return r.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Did the agent log a call (done) on this lead in Pipedrive since `since`? */
+async function hasCallSince(env: Env, leadId: string, agentId: string, since: number): Promise<boolean> {
+  if (!env.PIPEDRIVE_TOKEN) return false;
+  try {
+    const base = env.PIPEDRIVE_API_BASE.replace(/\/v1$/, "/v2");
+    const r = await fetch(`${base}/activities?lead_id=${encodeURIComponent(leadId)}&done=true&limit=100`, {
+      headers: { "x-api-token": env.PIPEDRIVE_TOKEN },
+    });
+    if (!r.ok) return false;
+    const body = (await r.json()) as { data?: { type?: string; owner_id?: number; marked_as_done_time?: string | null; add_time?: string }[] };
+    return (body.data ?? []).some((a) => {
+      const t = Date.parse(((a.marked_as_done_time ?? a.add_time ?? "") as string).replace(" ", "T") + (/[zZ+]/.test(a.marked_as_done_time ?? a.add_time ?? "") ? "" : "Z"));
+      return a.type === "call" && String(a.owner_id) === agentId && t >= since - 60_000;
+    });
   } catch {
     return false;
   }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { accept, alarm, decline, receive, BROADCAST_MS, EXCLUSIVE_MS, type Effect, type LeadState } from "../src/core";
+import { accept, alarm, callCheck, decline, receive, BROADCAST_MS, CALL_WINDOW_MS, EXCLUSIVE_MS, type Effect, type LeadState } from "../src/core";
 
 const MARIUSZ = "35093978";
 const DYMITR = "33817340";
@@ -189,5 +189,74 @@ describe("leads outside everyone's schedule wait for the next slot", () => {
     const r = receive(null, { leadId: LEAD, at: SAT, candidates: [], oncallId: PATRYK, nextSlotAt: SAT + 80 * 3_600_000 });
     expect(r.state.status).toBe("oncall");
     expect(r.state.ownerId).toBe(PATRYK);
+  });
+});
+
+describe("night leads: 30 minutes to take and call, otherwise the lead moves on", () => {
+  const NIGHT = Date.parse("2027-01-12T23:10:00+01:00");
+  const NINE = Date.parse("2027-01-13T09:00:00+01:00");
+  const c = [MARIUSZ, DYMITR];
+
+  const morning = () => {
+    const q = receive(null, { leadId: LEAD, at: NIGHT, candidates: [], oncallId: PATRYK, nextSlotAt: NINE });
+    return { queued: q, opened: alarm(q.state, { at: NINE, candidates: c, oncallId: PATRYK }) };
+  };
+
+  it("at night the client gets a neutral acknowledgement at once, no agent is notified", () => {
+    const { queued } = morning();
+    expect(ofType(queued.effects, "client_ack")).toEqual([{ type: "client_ack", nextContactAt: NINE }]);
+    expect(ofType(queued.effects, "notify_offer")).toHaveLength(0);
+  });
+
+  it("at 9:00 the first agent gets 30 minutes, not 5", () => {
+    const { opened } = morning();
+    expect(ofType(opened.effects, "notify_offer")[0]?.expiresAt).toBe(NINE + CALL_WINDOW_MS);
+  });
+
+  it("take + call within 30 min: owner set at take, agent introduced to the client only after the call", () => {
+    const j = journal();
+    const { opened } = morning();
+    const taken = j.add(accept(opened.state, { agentId: MARIUSZ, at: NINE + 2 * 60_000, channel: "app" }));
+    expect(ofType(taken.effects, "set_owner")).toEqual([{ type: "set_owner", agentId: MARIUSZ }]);
+    expect(ofType(taken.effects, "trigger_greeting")).toHaveLength(0);
+
+    const notYet = j.add(callCheck(taken.state, { at: NINE + 7 * 60_000, callFound: false, candidates: c, oncallId: PATRYK }));
+    expect(ofType(notYet.effects, "set_alarm")[0]?.at).toBe(NINE + 12 * 60_000);
+
+    const called = j.add(callCheck(notYet.state, { at: NINE + 12 * 60_000, callFound: true, candidates: c, oncallId: PATRYK }));
+    expect(called.state.callConfirmed).toBe(true);
+    expect(ofType(called.effects, "trigger_greeting")).toEqual([{ type: "trigger_greeting", agentId: MARIUSZ }]);
+    expect(j.count("set_owner")).toBe(1);
+  });
+
+  it("taken but no call by 9:30: lead taken back, offered to the others for 5 min, first agent excluded", () => {
+    const { opened } = morning();
+    const taken = accept(opened.state, { agentId: MARIUSZ, at: NINE + 60_000, channel: "app" }).state;
+    const r = callCheck(taken, { at: NINE + CALL_WINDOW_MS, callFound: false, candidates: c, oncallId: PATRYK });
+    expect(r.state.status).toBe("broadcast");
+    expect(r.state.ownerId).toBeUndefined();
+    expect(r.state.reclaimedFrom).toEqual([MARIUSZ]);
+    expect(ofType(r.effects, "set_owner")).toEqual([{ type: "set_owner", agentId: PATRYK }]);
+    expect(ofType(r.effects, "notify_offer").map((e) => e.agentId)).toEqual([DYMITR]);
+
+    // Dymitr takes it: daytime rules, introduced at once, one greeting in total.
+    const d = accept(r.state, { agentId: DYMITR, at: NINE + CALL_WINDOW_MS + 60_000, channel: "app" });
+    expect(ofType(d.effects, "set_owner")).toEqual([{ type: "set_owner", agentId: DYMITR }]);
+    expect(ofType(d.effects, "trigger_greeting")).toEqual([{ type: "trigger_greeting", agentId: DYMITR }]);
+  });
+
+  it("nobody takes it in 30 minutes: normal broadcast, then on-call", () => {
+    const { opened } = morning();
+    const b = alarm(opened.state, { at: NINE + CALL_WINDOW_MS, candidates: c, oncallId: PATRYK });
+    expect(b.state.status).toBe("broadcast");
+    const o = alarm(b.state, { at: NINE + CALL_WINDOW_MS + BROADCAST_MS, candidates: c, oncallId: PATRYK });
+    expect(o.state.ownerId).toBe(PATRYK);
+  });
+
+  it("daytime leads keep the old behaviour: greeting at acceptance, no call check", () => {
+    const s = receive(null, { leadId: LEAD, at: T0, candidates: c, oncallId: PATRYK }).state;
+    const a = accept(s, { agentId: MARIUSZ, at: T0 + 60_000, channel: "app" });
+    expect(ofType(a.effects, "trigger_greeting")).toHaveLength(1);
+    expect(a.state.callDeadline).toBeUndefined();
   });
 });

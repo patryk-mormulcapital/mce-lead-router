@@ -12,6 +12,8 @@ const DYMITR = { id: "33817340", email: "dymitr@mormulcapital.com" };
 const T0 = Date.parse("2027-01-04T10:15:00+01:00");
 
 let calls: { url: string; body: string }[] = [];
+/** Calls "logged in Pipedrive" per lead, returned by the mocked activities endpoint. */
+let loggedCalls: Record<string, { type: string; owner_id: number; marked_as_done_time: string }[]> = {};
 
 function mockOutbound() {
   for (const origin of ["https://pipedrive.test", "https://hooks.test"]) {
@@ -20,6 +22,8 @@ function mockOutbound() {
       .intercept({ path: () => true, method: () => true })
       .reply(200, (opts) => {
         calls.push({ url: origin + opts.path, body: String(opts.body ?? "") });
+        const m = /\/v2\/activities\?lead_id=([^&]+)/.exec(String(opts.path));
+        if (m) return { success: true, data: loggedCalls[decodeURIComponent(m[1]!)] ?? [] };
         return { success: true };
       })
       .persist();
@@ -50,6 +54,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   calls = [];
+  loggedCalls = {};
   fetchMock.activate();
   fetchMock.disableNetConnect();
   mockOutbound();
@@ -162,5 +167,42 @@ describe("first scenario through the Worker", () => {
     expect(await (await sendLead(lead, Date.parse("2027-02-02T11:00:00+01:00"))).json()).toEqual({ result: "oncall" });
     expect(JSON.parse(ownerCalls(lead)[0]!.body)).toEqual({ owner_id: 30170279 });
     expect(calls.filter((c) => c.url.endsWith("/oncall"))).toHaveLength(1);
+  });
+
+  it("night lead: neutral ack at once, 30 min at 9:00, agent introduced after the call is in Pipedrive", async () => {
+    await env.DB.prepare(`DELETE FROM absences`).run();
+    const lead = newLeadId();
+    const night = Date.parse("2027-01-12T23:10:00+01:00");
+    const nine = Date.parse("2027-01-13T10:00:00+01:00"); // test schedules start at 10:00
+    expect(await (await sendLead(lead, night)).json()).toEqual({ result: "queued" });
+    expect(calls.filter((c) => c.url.endsWith("/ack"))).toHaveLength(1);
+
+    await advance(lead, nine);
+    const first = (await offeredTo(lead))[0]!;
+    const agent = first.agent_id === MARIUSZ.id ? MARIUSZ : DYMITR;
+    expect((await asAgent(agent, `/api/offers/${lead}/accept`, { at: nine + 2 * 60_000 })).status).toBe(200);
+    expect(ownerCalls(lead).map((c) => JSON.parse(c.body).owner_id)).toEqual([Number(agent.id)]);
+    expect(greetingCalls(lead)).toHaveLength(0);
+
+    loggedCalls[lead] = [{ type: "call", owner_id: Number(agent.id), marked_as_done_time: new Date(nine + 5 * 60_000).toISOString() }];
+    await advance(lead, nine + 7 * 60_000);
+    expect(greetingCalls(lead)).toHaveLength(1);
+  });
+
+  it("night lead taken but not called by the deadline goes to the other agent", async () => {
+    const lead = newLeadId();
+    const night = Date.parse("2027-01-13T22:00:00+01:00");
+    const open = Date.parse("2027-01-14T10:00:00+01:00");
+    await sendLead(lead, night);
+    await advance(lead, open);
+    const first = (await offeredTo(lead))[0]!;
+    const agent = first.agent_id === MARIUSZ.id ? MARIUSZ : DYMITR;
+    const other = agent === MARIUSZ ? DYMITR : MARIUSZ;
+    await asAgent(agent, `/api/offers/${lead}/accept`, { at: open + 60_000 });
+    await advance(lead, open + 30 * 60_000);
+    expect(ownerCalls(lead).map((c) => JSON.parse(c.body).owner_id)).toEqual([Number(agent.id), 30170279]);
+    expect((await asAgent(other, `/api/offers/${lead}/accept`, { at: open + 31 * 60_000 })).status).toBe(200);
+    expect(ownerCalls(lead).map((c) => JSON.parse(c.body).owner_id)).toEqual([Number(agent.id), 30170279, Number(other.id)]);
+    expect(greetingCalls(lead)).toHaveLength(1);
   });
 });
