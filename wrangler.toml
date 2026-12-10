@@ -31,5 +31,5 @@ new_classes = ["LeadRouter"]
 [[d1_databases]]
 binding = "DB"
 database_name = "mce-lead-router"
-database_id = "00000000-0000-0000-0000-000000000000" # replaced after `wrangler d1 create mce-lead-router`
+database_id = "f90f215a-69e9-44cf-a1b1-61e7124bdaad"
 migrations_dir = "migrations"
