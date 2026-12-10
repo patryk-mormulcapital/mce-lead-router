@@ -288,7 +288,7 @@ function ResultsView() {
             <li>{lv.leadsPerMonth} company leads per month</li>
             <li>At least {lv.minReservations} sale(s) per quarter{lv.companyNeeded ? `, ${lv.companyNeeded} of them from company leads` : ""}</li>
             <li>At least {Math.round(lv.minQualifiedRate * 100)}% of leads to Qualified</li>
-            <li>First call attempt within 60 min for 80% of leads</li>
+            <li>Call every lead right after taking it (night leads: within 30 min from 9:00)</li>
             <li>No deal without a next step for more than 7 days</li>
           </ul>
           {lv.noReservation && (

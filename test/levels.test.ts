@@ -4,7 +4,7 @@ import { monthlyPool, PL_DESK, reviewQuarter, type QuarterResult } from "../src/
 const good: Omit<QuarterResult, "level" | "reservations" | "companyReservations"> = {
   poolLeads: 200,
   qualified: 34, // 17%
-  fastFirstAttemptRate: 0.85,
+  fastFirstAttemptRate: 1,
   dealsWithoutNextStep: 0,
   warnedLastQuarter: false,
   daysSinceLastReservation: 10,
