@@ -15,8 +15,8 @@ not_found_handling = "single-page-application"
 ONCALL_AGENT_ID = "30170279"   # Patryk
 PIPEDRIVE_API_BASE = "https://mormulcapitalestates.pipedrive.com/api/v1"
 ALLOW_TEST_CLOCK = "0"
-ACCESS_TEAM_DOMAIN = ""   # e.g. "mormulcapital.cloudflareaccess.com" (Zero Trust team domain)
-ACCESS_AUD = ""           # Application Audience (AUD) tag of the "MCE Agent" Access application
+ACCESS_TEAM_DOMAIN = "mormulcapital.cloudflareaccess.com"
+ACCESS_AUD = "8193e1eb90e213824d8b65ac7c91d59708ab4a5afdc653d8f6a2ade5efb96046"   # Access app "MCE Agent"
 # Secrets (wrangler secret put): ROUTER_SECRET, PIPEDRIVE_TOKEN
 # Optional webhooks (Zapier Catch Hooks): GREETING_WEBHOOK_URL, OFFER_WEBHOOK_URL, ONCALL_WEBHOOK_URL
 
