@@ -2,11 +2,21 @@ name = "mce-lead-router"
 main = "src/index.ts"
 compatibility_date = "2024-09-23"
 compatibility_flags = ["nodejs_compat"]
+# Production address (needs the zone mormulcapital.com in this Cloudflare account).
+routes = [{ pattern = "agent.mormulcapital.com", custom_domain = true }]
+workers_dev = false   # only reachable through agent.mormulcapital.com (behind Cloudflare Access)
+
+# Agent app (React PWA) built into ./dist; API routes fall through to the Worker.
+[assets]
+directory = "./dist"
+not_found_handling = "single-page-application"
 
 [vars]
 ONCALL_AGENT_ID = "30170279"   # Patryk
 PIPEDRIVE_API_BASE = "https://mormulcapitalestates.pipedrive.com/api/v1"
 ALLOW_TEST_CLOCK = "0"
+ACCESS_TEAM_DOMAIN = "mormulcapital.cloudflareaccess.com"
+ACCESS_AUD = "8193e1eb90e213824d8b65ac7c91d59708ab4a5afdc653d8f6a2ade5efb96046"   # Access app "MCE Agent"
 # Secrets (wrangler secret put): ROUTER_SECRET, PIPEDRIVE_TOKEN
 # Optional webhooks (Zapier Catch Hooks): GREETING_WEBHOOK_URL, OFFER_WEBHOOK_URL, ONCALL_WEBHOOK_URL
 
@@ -16,10 +26,10 @@ class_name = "LeadRouter"
 
 [[migrations]]
 tag = "v1"
-new_classes = ["LeadRouter"]
+new_sqlite_classes = ["LeadRouter"]   # SQLite-backed: works on the Workers Free and Paid plans
 
 [[d1_databases]]
 binding = "DB"
 database_name = "mce-lead-router"
-database_id = "00000000-0000-0000-0000-000000000000" # replaced after `wrangler d1 create mce-lead-router`
+database_id = "f90f215a-69e9-44cf-a1b1-61e7124bdaad"
 migrations_dir = "migrations"

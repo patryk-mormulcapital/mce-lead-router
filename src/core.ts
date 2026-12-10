@@ -15,9 +15,15 @@
 
 export const EXCLUSIVE_MS = 300_000; // 5 min for the agent picked by rotation (Patryk, 10.12.2026)
 export const BROADCAST_MS = 300_000; // 5 min for all other eligible agents (Patryk, 10.12.2026)
+/** A lead that arrives when nobody is scheduled waits for the next scheduled slot, but never longer than this. */
+export const MAX_QUEUE_MS = 72 * 3_600_000;
+/** Leads that waited in the queue (night, nobody scheduled): the picked agent must take AND call within 30 min. */
+export const CALL_WINDOW_MS = 30 * 60_000;
+/** How often the router looks for the call in Pipedrive during that window. */
+export const CALL_CHECK_EVERY_MS = 5 * 60_000;
 
 export type Phase = "exclusive" | "broadcast";
-export type LeadStatus = "exclusive" | "broadcast" | "assigned" | "oncall";
+export type LeadStatus = "queued" | "exclusive" | "broadcast" | "assigned" | "oncall";
 export type OfferStatus = "pending" | "accepted" | "declined" | "expired" | "cancelled";
 export type Channel = "app" | "whatsapp" | "phone";
 
@@ -38,8 +44,14 @@ export interface LeadState {
   offers: Offer[];
   ownerId?: string;
   assignedAt?: number;
-  ownerSetEmitted: boolean;
+  /** Last owner sent to Pipedrive (set_owner is emitted only when this changes). */
+  ownerSetTo?: string;
   greetingEmitted: boolean;
+  clientAckEmitted?: boolean;
+  /** Queued leads: the call must be logged in Pipedrive by this time, or the lead moves on. */
+  callDeadline?: number;
+  callConfirmed?: boolean;
+  reclaimedFrom?: string[];
   duplicates: number;
   rejectedAccepts: number;
 }
@@ -54,6 +66,8 @@ export type Effect =
   | { type: "clear_alarm" }
   | { type: "set_owner"; agentId: string }
   | { type: "trigger_greeting"; agentId: string }
+  | { type: "client_ack"; nextContactAt: number }
+  | { type: "check_call"; agentId: string; since: number }
   | { type: "alert_oncall"; reason: "no_eligible_agent" | "queue_exhausted" }
   | { type: "event"; name: string; key: string; agentId?: string; data?: Record<string, unknown> };
 
@@ -92,19 +106,32 @@ function openBroadcast(s: LeadState, at: number, candidates: Candidates, oncallI
   effects.push({ type: "set_alarm", at: expiresAt });
 }
 
-function assign(s: LeadState, agentId: string, at: number, effects: Effect[]): void {
-  s.ownerId = agentId;
-  s.assignedAt = at;
-  effects.push({ type: "clear_alarm" });
-  if (!s.ownerSetEmitted) {
-    s.ownerSetEmitted = true;
+function setOwner(s: LeadState, agentId: string, effects: Effect[]): void {
+  if (s.ownerSetTo !== agentId) {
+    s.ownerSetTo = agentId;
     effects.push({ type: "set_owner", agentId });
   }
+}
+
+function greet(s: LeadState, agentId: string, effects: Effect[]): void {
   if (!s.greetingEmitted) {
     s.greetingEmitted = true;
     effects.push({ type: "trigger_greeting", agentId });
     effects.push({ type: "event", name: "client.greeting_triggered", key: `greet:${s.leadId}`, agentId });
   }
+}
+
+function assign(s: LeadState, agentId: string, at: number, effects: Effect[]): void {
+  s.ownerId = agentId;
+  s.assignedAt = at;
+  effects.push({ type: "clear_alarm" });
+  setOwner(s, agentId, effects);
+  if (s.callDeadline !== undefined && !s.callConfirmed) {
+    // Queued lead: introduce the agent to the client only once the call is in Pipedrive.
+    effects.push({ type: "set_alarm", at: Math.min(at + CALL_CHECK_EVERY_MS, s.callDeadline) });
+    return;
+  }
+  greet(s, agentId, effects);
 }
 
 function escalate(s: LeadState, at: number, oncallId: string, reason: "no_eligible_agent" | "queue_exhausted", effects: Effect[]): void {
@@ -114,10 +141,41 @@ function escalate(s: LeadState, at: number, oncallId: string, reason: "no_eligib
   assign(s, oncallId, at, effects);
 }
 
+function startExclusive(s: LeadState, at: number, agentId: string, effects: Effect[], callWindow = false): void {
+  s.status = "exclusive";
+  const expiresAt = at + (callWindow ? CALL_WINDOW_MS : EXCLUSIVE_MS);
+  if (callWindow) s.callDeadline = expiresAt;
+  const o: Offer = { id: offerId(s.leadId, "exclusive", agentId), agentId, phase: "exclusive", createdAt: at, expiresAt, status: "pending" };
+  s.offers.push(o);
+  effects.push({ type: "event", name: "offer.created", key: `offer:${o.id}`, agentId });
+  effects.push({ type: "notify_offer", agentId, offerId: o.id, phase: "exclusive", expiresAt: o.expiresAt });
+  effects.push({ type: "set_alarm", at: o.expiresAt });
+}
+
+/**
+ * Nobody eligible right now: wait for the next scheduled slot (agents set their own
+ * availability in the app, weekends included); if there is none within 72 h of
+ * arrival, the on-call person gets the lead.
+ */
+function queueOrEscalate(s: LeadState, at: number, nextSlotAt: number | null | undefined, oncallId: string, effects: Effect[]): void {
+  if (nextSlotAt != null && nextSlotAt > at && nextSlotAt - s.receivedAt <= MAX_QUEUE_MS) {
+    const first = s.status !== "queued";
+    s.status = "queued";
+    if (first) effects.push({ type: "event", name: "lead.queued", key: `queued:${s.leadId}`, data: { until: nextSlotAt } });
+    if (!s.clientAckEmitted) {
+      s.clientAckEmitted = true;
+      effects.push({ type: "client_ack", nextContactAt: nextSlotAt });
+    }
+    effects.push({ type: "set_alarm", at: nextSlotAt });
+    return;
+  }
+  escalate(s, at, oncallId, "no_eligible_agent", effects);
+}
+
 /** A new lead arrives (from the Zap). Duplicate posts are ignored. */
 export function receive(
   prev: LeadState | null,
-  input: { leadId: string; at: number; candidates: Candidates; oncallId: string },
+  input: { leadId: string; at: number; candidates: Candidates; oncallId: string; nextSlotAt?: number | null },
 ): Result {
   if (prev) {
     const s = clone(prev);
@@ -133,29 +191,14 @@ export function receive(
     receivedAt: input.at,
     status: "exclusive",
     offers: [],
-    ownerSetEmitted: false,
     greetingEmitted: false,
     duplicates: 0,
     rejectedAccepts: 0,
   };
   const effects: Effect[] = [{ type: "event", name: "lead.received", key: `recv:${s.leadId}` }];
   const first = input.candidates[0];
-  if (!first) {
-    escalate(s, input.at, input.oncallId, "no_eligible_agent", effects);
-    return { state: s, effects };
-  }
-  const o: Offer = {
-    id: offerId(s.leadId, "exclusive", first),
-    agentId: first,
-    phase: "exclusive",
-    createdAt: input.at,
-    expiresAt: input.at + EXCLUSIVE_MS,
-    status: "pending",
-  };
-  s.offers.push(o);
-  effects.push({ type: "event", name: "offer.created", key: `offer:${o.id}`, agentId: first });
-  effects.push({ type: "notify_offer", agentId: first, offerId: o.id, phase: "exclusive", expiresAt: o.expiresAt });
-  effects.push({ type: "set_alarm", at: o.expiresAt });
+  if (first) startExclusive(s, input.at, first, effects);
+  else queueOrEscalate(s, input.at, input.nextSlotAt, input.oncallId, effects);
   return { state: s, effects };
 }
 
@@ -221,10 +264,16 @@ export function decline(
 }
 
 /** The Durable Object alarm fired. Safe to call late, early or twice. */
-export function alarm(prev: LeadState, input: { at: number; candidates: Candidates; oncallId: string }): Result {
+export function alarm(prev: LeadState, input: { at: number; candidates: Candidates; oncallId: string; nextSlotAt?: number | null }): Result {
   const s = clone(prev);
   const effects: Effect[] = [];
   if (s.status === "assigned" || s.status === "oncall") return { state: s, effects };
+  if (s.status === "queued") {
+    const first = input.candidates[0];
+    if (first) startExclusive(s, input.at, first, effects, true);
+    else queueOrEscalate(s, input.at, input.nextSlotAt, input.oncallId, effects);
+    return { state: s, effects };
+  }
 
   const current = s.offers.filter((o) => o.phase === s.status && o.status === "pending");
   const due = current.filter((o) => input.at >= o.expiresAt);
@@ -243,5 +292,40 @@ export function alarm(prev: LeadState, input: { at: number; candidates: Candidat
   } else if (current.every((o) => o.status !== "pending")) {
     escalate(s, input.at, input.oncallId, "queue_exhausted", effects);
   }
+  return { state: s, effects };
+}
+
+/**
+ * Queued lead after acceptance: the router looked in Pipedrive for a call by the owner.
+ * Call found -> confirmed, client greeting with the agent's name. Deadline passed without
+ * a call -> the lead is taken back (agreed exception, 10.12.2026) and offered to the
+ * other agents for 5 minutes, then on-call.
+ */
+export function callCheck(
+  prev: LeadState,
+  input: { at: number; callFound: boolean; candidates: Candidates; oncallId: string },
+): Result {
+  const s = clone(prev);
+  const effects: Effect[] = [];
+  if (s.status !== "assigned" || s.callDeadline === undefined || s.callConfirmed || !s.ownerId) return { state: s, effects };
+  if (input.callFound) {
+    s.callConfirmed = true;
+    effects.push({ type: "event", name: "call.confirmed", key: `callok:${s.leadId}`, agentId: s.ownerId });
+    greet(s, s.ownerId, effects);
+    return { state: s, effects };
+  }
+  if (input.at < s.callDeadline) {
+    effects.push({ type: "set_alarm", at: Math.min(input.at + CALL_CHECK_EVERY_MS, s.callDeadline) });
+    return { state: s, effects };
+  }
+  const from = s.ownerId;
+  effects.push({ type: "event", name: "lead.reclaimed_no_call", key: `reclaim:${s.leadId}:${from}`, agentId: from });
+  s.reclaimedFrom = [...(s.reclaimedFrom ?? []), from];
+  s.ownerId = undefined;
+  s.assignedAt = undefined;
+  s.callDeadline = undefined; // the next agent works under daytime rules
+  s.status = "exclusive"; // so openBroadcast treats it as the end of the exclusive phase
+  setOwner(s, input.oncallId, effects); // out of the first agent's hands while the others decide
+  openBroadcast(s, input.at, input.candidates, input.oncallId, effects);
   return { state: s, effects };
 }

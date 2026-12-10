@@ -4,8 +4,8 @@
  * accept wins and duplicate webhooks land on the same state.
  */
 import { DurableObject } from "cloudflare:workers";
-import { accept, alarm, decline, receive, type Channel, type Effect, type LeadState, type Result } from "./core";
-import { candidates, type AgentSnapshot } from "./eligibility";
+import { accept, alarm, callCheck, decline, receive, type Channel, type Effect, type LeadState, type Result } from "./core";
+import { candidates, nextSlotStart, type AgentSnapshot } from "./eligibility";
 import type { Env } from "./env";
 
 interface Meta {
@@ -36,20 +36,16 @@ export class LeadRouter extends DurableObject<Env> {
     return this.env.ALLOW_TEST_CLOCK === "1" && typeof requested === "number" ? requested : Date.now();
   }
 
-  async receiveLead(input: { leadId: string; source?: string; language?: string; at?: number }): Promise<Result["reply"] | "offered" | "oncall"> {
+  async receiveLead(input: { leadId: string; source?: string; language?: string; at?: number }): Promise<Result["reply"] | "offered" | "queued" | "oncall"> {
     const at = this.now(input.at);
     const { state } = await this.load();
     const meta: Meta = { leadId: input.leadId, source: input.source ?? null, language: input.language ?? "pl" };
     if (!state) await this.ctx.storage.put("meta", meta);
-    const result = receive(state, {
-      leadId: input.leadId,
-      at,
-      candidates: state ? [] : await this.candidates(meta.language, at),
-      oncallId: this.env.ONCALL_AGENT_ID,
-    });
+    const pool = state ? { candidates: [], nextSlotAt: null } : await this.pool(meta.language, at);
+    const result = receive(state, { leadId: input.leadId, at, ...pool, oncallId: this.env.ONCALL_AGENT_ID });
     await this.commit(result, at, meta);
     if (result.reply) return result.reply;
-    return result.state.status === "oncall" ? "oncall" : "offered";
+    return result.state.status === "oncall" ? "oncall" : result.state.status === "queued" ? "queued" : "offered";
   }
 
   async acceptOffer(input: { agentId: string; channel: Channel; at?: number }): Promise<NonNullable<Result["reply"]>> {
@@ -65,7 +61,8 @@ export class LeadRouter extends DurableObject<Env> {
     const at = this.now(input.at);
     const { state, meta } = await this.load();
     if (!state || !meta) return "no_offer";
-    const result = decline(state, { agentId: input.agentId, at, candidates: await this.candidates(meta.language, at), oncallId: this.env.ONCALL_AGENT_ID });
+    const { candidates: c } = await this.pool(meta.language, at);
+    const result = decline(state, { agentId: input.agentId, at, candidates: c, oncallId: this.env.ONCALL_AGENT_ID });
     await this.commit(result, at, meta);
     return result.reply ?? "no_offer";
   }
@@ -88,12 +85,19 @@ export class LeadRouter extends DurableObject<Env> {
     const { state, meta, pending } = await this.load();
     if (pending) await this.flushPending(pending, at, meta?.leadId ?? "");
     if (!state || !meta) return;
-    const result = alarm(state, { at, candidates: await this.candidates(meta.language, at), oncallId: this.env.ONCALL_AGENT_ID });
+    if (state.status === "assigned" && state.callDeadline !== undefined && !state.callConfirmed && state.ownerId) {
+      const callFound = await hasCallSince(this.env, state.leadId, state.ownerId, state.assignedAt ?? state.receivedAt);
+      const { candidates: c } = await this.pool(meta.language, at);
+      await this.commit(callCheck(state, { at, callFound, candidates: c, oncallId: this.env.ONCALL_AGENT_ID }), at, meta);
+      return;
+    }
+    const result = alarm(state, { at, ...(await this.pool(meta.language, at)), oncallId: this.env.ONCALL_AGENT_ID });
     await this.commit(result, at, meta);
   }
 
-  private async candidates(language: string, at: number): Promise<string[]> {
-    return candidates(await loadAgents(this.env.DB, at), language, at);
+  private async pool(language: string, at: number): Promise<{ candidates: string[]; nextSlotAt: number | null }> {
+    const agents = await loadAgents(this.env.DB, at);
+    return { candidates: candidates(agents, language, at), nextSlotAt: nextSlotStart(agents, language, at) };
   }
 
   /** Persist state first, then mirror to D1, then run external side effects. */
@@ -146,7 +150,12 @@ export class LeadRouter extends DurableObject<Env> {
           await postHook(this.env.ONCALL_WEBHOOK_URL, { leadId: s.leadId, reason: e.reason });
           break;
         case "set_owner":
-          pending.ownerAgentId = e.agentId;
+          pending.ownerAgentId = e.agentId; // latest owner wins if the lead was taken back
+          break;
+        case "client_ack":
+          await postHook(this.env.CLIENT_ACK_WEBHOOK_URL, { leadId: s.leadId, nextContactAt: e.nextContactAt });
+          break;
+        case "check_call":
           break;
         case "trigger_greeting":
           pending.greetingAgentId = e.agentId;
@@ -198,6 +207,25 @@ async function setPipedriveOwner(env: Env, leadId: string, agentId: string): Pro
       body: JSON.stringify({ owner_id: Number(agentId) }),
     });
     return r.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Did the agent log a call (done) on this lead in Pipedrive since `since`? */
+async function hasCallSince(env: Env, leadId: string, agentId: string, since: number): Promise<boolean> {
+  if (!env.PIPEDRIVE_TOKEN) return false;
+  try {
+    const base = env.PIPEDRIVE_API_BASE.replace(/\/v1$/, "/v2");
+    const r = await fetch(`${base}/activities?lead_id=${encodeURIComponent(leadId)}&done=true&limit=100`, {
+      headers: { "x-api-token": env.PIPEDRIVE_TOKEN },
+    });
+    if (!r.ok) return false;
+    const body = (await r.json()) as { data?: { type?: string; owner_id?: number; marked_as_done_time?: string | null; add_time?: string }[] };
+    return (body.data ?? []).some((a) => {
+      const t = Date.parse(((a.marked_as_done_time ?? a.add_time ?? "") as string).replace(" ", "T") + (/[zZ+]/.test(a.marked_as_done_time ?? a.add_time ?? "") ? "" : "Z"));
+      return a.type === "call" && String(a.owner_id) === agentId && t >= since - 60_000;
+    });
   } catch {
     return false;
   }
