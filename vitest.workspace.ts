@@ -21,6 +21,7 @@ export default [
                 ROUTER_SECRET: "test-secret",
                 ALLOW_TEST_CLOCK: "1",
                 DEV_TRUST_EMAIL_HEADER: "1",
+                ACCESS_AUD: "", // tests use the plain e-mail header
                 PIPEDRIVE_TOKEN: "test-token",
                 PIPEDRIVE_API_BASE: "https://pipedrive.test/api/v1",
                 GREETING_WEBHOOK_URL: "https://hooks.test/greeting",
