@@ -7,8 +7,10 @@
  * Agent identity = Cloudflare Access e-mail header (JWT verification comes with stage 3).
  */
 import { Hono } from "hono";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 import type { Channel } from "./core";
 import type { Env } from "./env";
+import { loadAgents } from "./lead-router";
 
 export { LeadRouter } from "./lead-router";
 
@@ -32,8 +34,32 @@ app.post("/webhooks/lead", async (c) => {
   return c.json({ result });
 });
 
+let jwks: ReturnType<typeof createRemoteJWKSet> | null = null;
+
+/**
+ * Agent identity. In production every /api request must carry a valid Cloudflare Access
+ * JWT for this application (ACCESS_TEAM_DOMAIN + ACCESS_AUD); the e-mail comes from the
+ * verified token, never from a plain header.
+ */
+async function agentEmail(c: { env: Env; req: { header: (n: string) => string | undefined } }): Promise<string | undefined> {
+  if (c.env.ACCESS_AUD && c.env.ACCESS_TEAM_DOMAIN) {
+    const token = c.req.header("cf-access-jwt-assertion");
+    if (!token) return undefined;
+    jwks ??= createRemoteJWKSet(new URL(`https://${c.env.ACCESS_TEAM_DOMAIN}/cdn-cgi/access/certs`));
+    try {
+      const { payload } = await jwtVerify(token, jwks, { issuer: `https://${c.env.ACCESS_TEAM_DOMAIN}`, audience: c.env.ACCESS_AUD });
+      return typeof payload.email === "string" ? payload.email.toLowerCase() : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  // Local development and tests only: trust the plain header. Production without ACCESS_AUD refuses everyone.
+  if (c.env.DEV_TRUST_EMAIL_HEADER === "1") return c.req.header("cf-access-authenticated-user-email")?.toLowerCase();
+  return undefined;
+}
+
 app.use("/api/*", async (c, next) => {
-  const email = c.req.header("cf-access-authenticated-user-email")?.toLowerCase();
+  const email = await agentEmail(c);
   if (!email) return c.json({ error: "not signed in" }, 401);
   const row = await c.env.DB.prepare(`SELECT id FROM agents WHERE lower(email) = ?1`).bind(email).first<{ id: string }>();
   if (!row) return c.json({ error: "not an agent" }, 403);
@@ -66,6 +92,103 @@ app.post("/api/offers/:leadId/decline", async (c) => {
   const body = await c.req.json<{ at?: unknown }>().catch(() => ({}) as { at?: unknown });
   const reply = await stub(c.env, c.req.param("leadId")).declineOffer({ agentId: c.get("agentId"), at: testAt(c.env, body) });
   return c.json({ result: reply }, STATUS[reply] ?? 409);
+});
+
+// ---- Agent app ---------------------------------------------------------------
+
+const today = () => new Date().toISOString().slice(0, 10);
+
+app.get("/api/me", async (c) => {
+  const id = c.get("agentId");
+  const db = c.env.DB;
+  const now = Date.now();
+  const [agent, schedule, absences] = await db.batch<Record<string, unknown>>([
+    db.prepare(`SELECT id, name, email, languages, status, pause_until FROM agents WHERE id = ?1`).bind(id),
+    db.prepare(`SELECT weekday, start_min, end_min FROM schedules WHERE agent_id = ?1 AND (valid_to IS NULL OR valid_to >= ?2) ORDER BY weekday, start_min`).bind(id, today()),
+    db.prepare(`SELECT rowid AS id, from_date, to_date, reason FROM absences WHERE agent_id = ?1 AND to_date >= ?2 ORDER BY from_date`).bind(id, today()),
+  ]);
+  const snap = (await loadAgents(db, now)).find((a) => a.id === id);
+  const a = agent?.results[0] ?? {};
+  return c.json({
+    agent: { id, name: a.name, languages: JSON.parse(String(a.languages ?? "[]")), status: a.status, pauseUntil: a.pause_until ?? null },
+    pool: { used: snap?.poolUsed ?? 0, limit: snap?.poolLimit ?? 0 },
+    schedule: schedule?.results ?? [],
+    absences: absences?.results ?? [],
+  });
+});
+
+app.post("/api/me/status", async (c) => {
+  const body = await c.req.json<{ status?: string; pauseMinutes?: number }>().catch(() => ({}) as { status?: string; pauseMinutes?: number });
+  const id = c.get("agentId");
+  let status = body.status;
+  let pauseUntil: number | null = null;
+  if (typeof body.pauseMinutes === "number" && [15, 30, 60].includes(body.pauseMinutes)) {
+    status = "paused";
+    pauseUntil = Date.now() + body.pauseMinutes * 60_000;
+  }
+  if (status !== "available" && status !== "offline" && status !== "paused") return c.json({ error: "status" }, 400);
+  await c.env.DB.batch([
+    c.env.DB.prepare(`UPDATE agents SET status = ?2, pause_until = ?3 WHERE id = ?1`).bind(id, status === "paused" ? "available" : status, pauseUntil),
+    c.env.DB.prepare(`INSERT OR IGNORE INTO events (agent_id, type, payload, at, idempotency_key) VALUES (?1, 'agent.status_changed', ?2, ?3, ?4)`)
+      .bind(id, JSON.stringify({ status, pauseUntil }), Date.now(), `status:${id}:${Date.now()}`),
+  ]);
+  return c.json({ ok: true });
+});
+
+app.put("/api/me/schedule", async (c) => {
+  const body = await c.req.json<{ slots?: { weekday: number; startMin: number; endMin: number }[] }>().catch(() => ({}) as { slots?: never[] });
+  const slots = body.slots ?? [];
+  const valid = slots.every((s) => Number.isInteger(s.weekday) && s.weekday >= 1 && s.weekday <= 7 && Number.isInteger(s.startMin) && Number.isInteger(s.endMin) && 0 <= s.startMin && s.startMin < s.endMin && s.endMin <= 1440);
+  if (!valid || slots.length > 50) return c.json({ error: "invalid slots" }, 400);
+  const id = c.get("agentId");
+  const t = today();
+  const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+  await c.env.DB.batch([
+    c.env.DB.prepare(`DELETE FROM schedules WHERE agent_id = ?1 AND valid_from >= ?2`).bind(id, t),
+    c.env.DB.prepare(`UPDATE schedules SET valid_to = ?2 WHERE agent_id = ?1 AND valid_to IS NULL`).bind(id, yesterday),
+    ...slots.map((s) => c.env.DB.prepare(`INSERT INTO schedules (agent_id, weekday, start_min, end_min, valid_from) VALUES (?1, ?2, ?3, ?4, ?5)`).bind(id, s.weekday, s.startMin, s.endMin, t)),
+  ]);
+  return c.json({ ok: true });
+});
+
+app.post("/api/me/absences", async (c) => {
+  const b = await c.req.json<{ fromDate?: string; toDate?: string; reason?: string }>().catch(() => ({}) as Record<string, string>);
+  const re = /^\d{4}-\d{2}-\d{2}$/;
+  if (!b.fromDate || !b.toDate || !re.test(b.fromDate) || !re.test(b.toDate) || b.toDate < b.fromDate) return c.json({ error: "dates" }, 400);
+  await c.env.DB.prepare(`INSERT INTO absences (agent_id, from_date, to_date, reason) VALUES (?1, ?2, ?3, ?4)`).bind(c.get("agentId"), b.fromDate, b.toDate, (b.reason ?? "").slice(0, 100)).run();
+  return c.json({ ok: true });
+});
+
+app.delete("/api/me/absences/:id", async (c) => {
+  await c.env.DB.prepare(`DELETE FROM absences WHERE rowid = ?1 AND agent_id = ?2`).bind(Number(c.req.param("id")), c.get("agentId")).run();
+  return c.json({ ok: true });
+});
+
+app.get("/api/me/leads", async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT pipedrive_lead_id AS id, source, language, assigned_at FROM leads WHERE owner_agent_id = ?1 AND assigned_at >= ?2 ORDER BY assigned_at DESC LIMIT 30`,
+  )
+    .bind(c.get("agentId"), Date.now() - 14 * 86_400_000)
+    .all();
+  return c.json({ leads: results });
+});
+
+/** Client name and phone, read live from Pipedrive and only for the lead's owner (nothing stored). */
+app.get("/api/leads/:leadId/contact", async (c) => {
+  const leadId = c.req.param("leadId");
+  const row = await c.env.DB.prepare(`SELECT owner_agent_id FROM leads WHERE pipedrive_lead_id = ?1`).bind(leadId).first<{ owner_agent_id: string | null }>();
+  if (!row || row.owner_agent_id !== c.get("agentId")) return c.json({ error: "not your lead" }, 403);
+  if (!c.env.PIPEDRIVE_TOKEN) return c.json({ name: null, phone: null });
+  const h = { "x-api-token": c.env.PIPEDRIVE_TOKEN };
+  const lead = (await (await fetch(`${c.env.PIPEDRIVE_API_BASE}/leads/${encodeURIComponent(leadId)}`, { headers: h })).json()) as { data?: { title?: string; person_id?: number } };
+  const pid = lead.data?.person_id;
+  let phone: string | null = null;
+  if (pid) {
+    const person = (await (await fetch(`${c.env.PIPEDRIVE_API_BASE}/persons/${pid}`, { headers: h })).json()) as { data?: { phone?: { value?: string; primary?: boolean }[] } };
+    const phones = person.data?.phone ?? [];
+    phone = (phones.find((p) => p.primary) ?? phones[0])?.value ?? null;
+  }
+  return c.json({ name: lead.data?.title ?? null, phone });
 });
 
 export default app;

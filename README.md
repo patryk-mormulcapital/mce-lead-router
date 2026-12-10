@@ -35,6 +35,14 @@ Daytime: Exclusive offer 5 min to the agent furthest behind their monthly pool (
 
 Before deploying (stage 3): verify the Cloudflare Access JWT (`cf-access-jwt-assertion`), not only the e-mail header.
 
+## Agent app
+
+`app/` – React PWA (Status: availability, pause, pool, my leads · Offer: countdown, Take / Decline · Your lead: Call, Open in Pipedrive · Schedule: weekly hours, days off). Built into `dist/` and served by the same Worker at agent.mormulcapital.com behind Cloudflare Access (JWT verified with `ACCESS_TEAM_DOMAIN` + `ACCESS_AUD`).
+
+Local: `.dev.vars` with `ROUTER_SECRET` and `DEV_TRUST_EMAIL_HEADER="1"`, then `npm run dev`.
+
+Deploy: GitHub Actions on push to `main` (tests, D1 migrations, `wrangler deploy`); needs repo secrets `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` and the real `database_id` in `wrangler.toml`.
+
 ## Run
 
 ```bash

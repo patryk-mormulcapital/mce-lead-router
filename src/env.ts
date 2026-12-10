@@ -12,4 +12,9 @@ export interface Env {
   OFFER_WEBHOOK_URL?: string;
   ONCALL_WEBHOOK_URL?: string;
   CLIENT_ACK_WEBHOOK_URL?: string;
+  /** Cloudflare Access: team domain (e.g. mce.cloudflareaccess.com) and the application AUD tag. */
+  ACCESS_TEAM_DOMAIN?: string;
+  ACCESS_AUD?: string;
+  /** "1" only in local dev / tests: trust cf-access-authenticated-user-email without a JWT. */
+  DEV_TRUST_EMAIL_HEADER?: string;
 }
