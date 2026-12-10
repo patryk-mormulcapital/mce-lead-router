@@ -4,7 +4,7 @@
  * accept wins and duplicate webhooks land on the same state.
  */
 import { DurableObject } from "cloudflare:workers";
-import { accept, alarm, callCheck, decline, receive, type Channel, type Effect, type LeadState, type Result } from "./core";
+import { accept, alarm, callCheck, callStarted, decline, receive, type Channel, type Effect, type LeadState, type Result } from "./core";
 import { candidates, nextSlotStart, type AgentSnapshot } from "./eligibility";
 import type { Env } from "./env";
 import { pushToAgent } from "./push";
@@ -56,6 +56,16 @@ export class LeadRouter extends DurableObject<Env> {
     const result = accept(state, { agentId: input.agentId, at, channel: input.channel });
     await this.commit(result, at, meta);
     return result.reply ?? "no_offer";
+  }
+
+  /** The owner tapped "Call" in the app. */
+  async startCall(input: { agentId: string; at?: number }): Promise<NonNullable<Result["reply"]>> {
+    const at = this.now(input.at);
+    const { state, meta } = await this.load();
+    if (!state || !meta) return "no_offer";
+    const result = callStarted(state, { agentId: input.agentId, at });
+    await this.commit(result, at, meta);
+    return result.reply ?? "ignored";
   }
 
   async declineOffer(input: { agentId: string; at?: number }): Promise<NonNullable<Result["reply"]>> {

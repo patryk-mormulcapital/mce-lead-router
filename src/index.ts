@@ -278,6 +278,46 @@ app.get("/api/push/status", async (c) => {
 });
 
 /** Client name and phone, read live from Pipedrive and only for the lead's owner (nothing stored). */
+/** Agent tapped "Call": confirms the call start (5-min rule) before the phone dialer opens. */
+app.post("/api/leads/:leadId/call", async (c) => {
+  const body = await c.req.json<{ at?: unknown }>().catch(() => ({}) as { at?: unknown });
+  const reply = await stub(c.env, c.req.param("leadId")).startCall({ agentId: c.get("agentId"), at: testAt(c.env, body) });
+  return c.json({ result: reply }, reply === "accepted" ? 200 : 403);
+});
+
+const OUTCOMES = { answered: "Call – client answered", no_answer: "Call – no answer", wrong_number: "Call – wrong number" } as const;
+const SECOND_TRY_MS = 2 * 3_600_000;
+
+/**
+ * Call outcome from the app. Logs a done call activity on the lead in Pipedrive (owner = agent);
+ * no answer -> also a call task for a second attempt in 2 h.
+ */
+app.post("/api/leads/:leadId/outcome", async (c) => {
+  const leadId = c.req.param("leadId");
+  const agentId = c.get("agentId");
+  const { outcome } = await c.req.json<{ outcome?: string }>().catch(() => ({}) as { outcome?: string });
+  if (!outcome || !(outcome in OUTCOMES)) return c.json({ error: "bad outcome" }, 400);
+  const row = await c.env.DB.prepare(`SELECT owner_agent_id FROM leads WHERE pipedrive_lead_id = ?1`).bind(leadId).first<{ owner_agent_id: string | null }>();
+  if (!row || row.owner_agent_id !== agentId) return c.json({ error: "not your lead" }, 403);
+  const now = Date.now();
+  const key = `outcome:${leadId}:${agentId}:${outcome}:${Math.floor(now / 60_000)}`; // one per outcome per minute (double taps)
+  const fresh = await c.env.DB.prepare(`INSERT OR IGNORE INTO events (lead_id, agent_id, type, payload, at, idempotency_key) VALUES (?1, ?2, 'call.outcome', ?3, ?4, ?5)`)
+    .bind(leadId, agentId, JSON.stringify({ outcome }), now, key)
+    .run();
+  if (!fresh.meta.changes) return c.json({ ok: true, duplicate: true });
+  if (!c.env.PIPEDRIVE_TOKEN) return c.json({ ok: true, pipedrive: false });
+  const post = (body: Record<string, unknown>) =>
+    fetch(`${c.env.PIPEDRIVE_API_BASE}/activities`, { method: "POST", headers: { "x-api-token": c.env.PIPEDRIVE_TOKEN!, "content-type": "application/json" }, body: JSON.stringify(body) });
+  const ymd = (t: number) => new Date(t).toISOString().slice(0, 10);
+  const hm = (t: number) => new Date(t).toISOString().slice(11, 16); // Pipedrive API times are UTC
+  await post({ subject: OUTCOMES[outcome as keyof typeof OUTCOMES], type: "call", done: 1, lead_id: leadId, user_id: Number(agentId), due_date: ymd(now), due_time: hm(now), note: "Logged from MCE Agent app" });
+  if (outcome === "no_answer") {
+    const t = now + SECOND_TRY_MS;
+    await post({ subject: "Second call attempt", type: "call", done: 0, lead_id: leadId, user_id: Number(agentId), due_date: ymd(t), due_time: hm(t) });
+  }
+  return c.json({ ok: true, pipedrive: true });
+});
+
 app.get("/api/leads/:leadId/contact", async (c) => {
   const leadId = c.req.param("leadId");
   const row = await c.env.DB.prepare(`SELECT owner_agent_id FROM leads WHERE pipedrive_lead_id = ?1`).bind(leadId).first<{ owner_agent_id: string | null }>();

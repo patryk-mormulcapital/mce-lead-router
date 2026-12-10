@@ -21,6 +21,8 @@ export const MAX_QUEUE_MS = 72 * 3_600_000;
 export const CALL_WINDOW_MS = 30 * 60_000;
 /** How often the router looks for the call in Pipedrive during that window. */
 export const CALL_CHECK_EVERY_MS = 5 * 60_000;
+/** Daytime leads: after "Take lead" the agent must tap "Call" within 5 min, or the lead moves on (Patryk, 10.12.2026). */
+export const CALL_TAP_MS = 5 * 60_000;
 
 export type Phase = "exclusive" | "broadcast";
 export type LeadStatus = "queued" | "exclusive" | "broadcast" | "assigned" | "oncall";
@@ -48,7 +50,7 @@ export interface LeadState {
   ownerSetTo?: string;
   greetingEmitted: boolean;
   clientAckEmitted?: boolean;
-  /** Queued leads: the call must be logged in Pipedrive by this time, or the lead moves on. */
+  /** The owner must start the call (tap "Call" in the app, or a call logged in Pipedrive) by this time, or the lead moves on. */
   callDeadline?: number;
   callConfirmed?: boolean;
   reclaimedFrom?: string[];
@@ -121,24 +123,29 @@ function greet(s: LeadState, agentId: string, effects: Effect[]): void {
   }
 }
 
-function assign(s: LeadState, agentId: string, at: number, effects: Effect[]): void {
+function assign(s: LeadState, agentId: string, at: number, effects: Effect[], requireCall = true): void {
   s.ownerId = agentId;
   s.assignedAt = at;
   effects.push({ type: "clear_alarm" });
   setOwner(s, agentId, effects);
-  if (s.callDeadline !== undefined && !s.callConfirmed) {
-    // Queued lead: introduce the agent to the client only once the call is in Pipedrive.
-    effects.push({ type: "set_alarm", at: Math.min(at + CALL_CHECK_EVERY_MS, s.callDeadline) });
+  if (!requireCall) {
+    // On-call (escalation): no call deadline, greeting right away.
+    s.callDeadline = undefined;
+    greet(s, agentId, effects);
     return;
   }
-  greet(s, agentId, effects);
+  // Night leads keep their 30-min window; daytime leads get 5 min from "Take lead".
+  s.callDeadline ??= at + CALL_TAP_MS;
+  s.callConfirmed = false;
+  // The client is introduced to the agent only once the call has started.
+  effects.push({ type: "set_alarm", at: Math.min(at + CALL_CHECK_EVERY_MS, s.callDeadline) });
 }
 
 function escalate(s: LeadState, at: number, oncallId: string, reason: "no_eligible_agent" | "queue_exhausted", effects: Effect[]): void {
   s.status = "oncall";
   effects.push({ type: "event", name: "lead.escalated_oncall", key: `oncall:${s.leadId}`, agentId: oncallId, data: { reason } });
   effects.push({ type: "alert_oncall", reason });
-  assign(s, oncallId, at, effects);
+  assign(s, oncallId, at, effects, false);
 }
 
 function startExclusive(s: LeadState, at: number, agentId: string, effects: Effect[], callWindow = false): void {
@@ -296,7 +303,24 @@ export function alarm(prev: LeadState, input: { at: number; candidates: Candidat
 }
 
 /**
- * Queued lead after acceptance: the router looked in Pipedrive for a call by the owner.
+ * The owner tapped "Call" in the app (the phone dialer opened with the client's number).
+ * Confirms the call at once: client greeting with the agent's name, no more checks.
+ * Idempotent; ignored for anyone but the current owner.
+ */
+export function callStarted(prev: LeadState, input: { agentId: string; at: number }): Result {
+  const s = clone(prev);
+  const effects: Effect[] = [];
+  if ((s.status !== "assigned" && s.status !== "oncall") || s.ownerId !== input.agentId) return { state: s, effects, reply: "ignored" };
+  if (s.callConfirmed || s.status === "oncall") return { state: s, effects, reply: "accepted" }; // on-call has no call deadline
+  s.callConfirmed = true;
+  effects.push({ type: "event", name: "call.started", key: `callok:${s.leadId}`, agentId: input.agentId, data: { afterMs: input.at - (s.assignedAt ?? input.at) } });
+  effects.push({ type: "clear_alarm" });
+  greet(s, input.agentId, effects);
+  return { state: s, effects, reply: "accepted" };
+}
+
+/**
+ * After acceptance: the router looked in Pipedrive for a call by the owner.
  * Call found -> confirmed, client greeting with the agent's name. Deadline passed without
  * a call -> the lead is taken back (agreed exception, 10.12.2026) and offered to the
  * other agents for 5 minutes, then on-call.
@@ -323,7 +347,7 @@ export function callCheck(
   s.reclaimedFrom = [...(s.reclaimedFrom ?? []), from];
   s.ownerId = undefined;
   s.assignedAt = undefined;
-  s.callDeadline = undefined; // the next agent works under daytime rules
+  s.callDeadline = undefined; // the next agent gets 5 min from taking it
   s.status = "exclusive"; // so openBroadcast treats it as the end of the exclusive phase
   setOwner(s, input.oncallId, effects); // out of the first agent's hands while the others decide
   openBroadcast(s, input.at, input.candidates, input.oncallId, effects);
