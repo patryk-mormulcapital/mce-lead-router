@@ -1,0 +1,163 @@
+import { describe, expect, it } from "vitest";
+import { accept, alarm, decline, receive, BROADCAST_MS, EXCLUSIVE_MS, type Effect, type LeadState } from "../src/core";
+
+const MARIUSZ = "35093978";
+const DYMITR = "33817340";
+const RENATA = "31328920";
+const PATRYK = "30170279"; // on-call
+const LEAD = "test-lead-0001";
+const T0 = Date.parse("2026-12-14T10:15:00+01:00");
+
+const ofType = <T extends Effect["type"]>(effects: Effect[], type: T) =>
+  effects.filter((e): e is Extract<Effect, { type: T }> => e.type === type);
+
+/** Collects every effect of a sequence of steps, to check "at most once" rules across the whole flow. */
+function journal() {
+  const all: Effect[] = [];
+  return {
+    add<R extends { effects: Effect[] }>(r: R): R {
+      all.push(...r.effects);
+      return r;
+    },
+    count: (type: Effect["type"]) => all.filter((e) => e.type === type).length,
+    all,
+  };
+}
+
+describe("first scenario: agent 1 lets it expire, agent 2 accepts, owner set once", () => {
+  it("assigns the lead to the second agent and sets the owner exactly once", () => {
+    const j = journal();
+    let s: LeadState = j.add(receive(null, { leadId: LEAD, at: T0, candidates: [MARIUSZ, DYMITR], oncallId: PATRYK })).state;
+
+    expect(s.status).toBe("exclusive");
+    const first = ofType(j.all, "notify_offer");
+    expect(first).toHaveLength(1);
+    expect(first[0]?.agentId).toBe(MARIUSZ);
+
+    // Mariusz does nothing; the 2-minute alarm fires.
+    const r1 = j.add(alarm(s, { at: T0 + EXCLUSIVE_MS, candidates: [MARIUSZ, DYMITR], oncallId: PATRYK }));
+    s = r1.state;
+    expect(s.status).toBe("broadcast");
+    expect(ofType(r1.effects, "notify_offer").map((e) => e.agentId)).toEqual([DYMITR]); // Mariusz is not offered again
+    expect(ofType(r1.effects, "set_alarm")[0]?.at).toBe(T0 + EXCLUSIVE_MS + BROADCAST_MS);
+
+    // Dymitr accepts 30 s into the broadcast.
+    const r2 = j.add(accept(s, { agentId: DYMITR, at: T0 + EXCLUSIVE_MS + 30_000, channel: "app" }));
+    s = r2.state;
+    expect(r2.reply).toBe("accepted");
+    expect(s.status).toBe("assigned");
+    expect(s.ownerId).toBe(DYMITR);
+    expect(ofType(r2.effects, "set_owner")).toEqual([{ type: "set_owner", agentId: DYMITR }]);
+
+    // The broadcast alarm may still fire (it was set before the accept): nothing must change.
+    const r3 = j.add(alarm(s, { at: T0 + EXCLUSIVE_MS + BROADCAST_MS, candidates: [MARIUSZ, DYMITR], oncallId: PATRYK }));
+    expect(r3.effects).toEqual([]);
+
+    expect(j.count("set_owner")).toBe(1);
+    expect(j.count("trigger_greeting")).toBe(1);
+    expect(j.count("alert_oncall")).toBe(0);
+  });
+});
+
+describe("no double assignment, no double greeting", () => {
+  const start = () => receive(null, { leadId: LEAD, at: T0, candidates: [MARIUSZ, DYMITR], oncallId: PATRYK }).state;
+
+  it("a late accept from agent 1 after agent 2 took the lead is rejected", () => {
+    let s = alarm(start(), { at: T0 + EXCLUSIVE_MS, candidates: [MARIUSZ, DYMITR], oncallId: PATRYK }).state;
+    s = accept(s, { agentId: DYMITR, at: T0 + EXCLUSIVE_MS + 5_000, channel: "app" }).state;
+    const late = accept(s, { agentId: MARIUSZ, at: T0 + EXCLUSIVE_MS + 6_000, channel: "whatsapp" });
+    expect(late.reply).toBe("already_taken");
+    expect(ofType(late.effects, "set_owner")).toHaveLength(0);
+    expect(ofType(late.effects, "trigger_greeting")).toHaveLength(0);
+    expect(late.state.ownerId).toBe(DYMITR);
+  });
+
+  it("an accept after the 2 minutes, before the alarm is processed, is rejected", () => {
+    const r = accept(start(), { agentId: MARIUSZ, at: T0 + EXCLUSIVE_MS + 1, channel: "app" });
+    expect(r.reply).toBe("offer_expired");
+    expect(r.state.status).toBe("exclusive");
+    expect(ofType(r.effects, "set_owner")).toHaveLength(0);
+  });
+
+  it("a repeated webhook for the same lead creates no new offer", () => {
+    const s = start();
+    const dup = receive(s, { leadId: LEAD, at: T0 + 2_000, candidates: [MARIUSZ, DYMITR], oncallId: PATRYK });
+    expect(dup.reply).toBe("ignored");
+    expect(dup.effects.map((e) => e.type)).toEqual(["event"]);
+    expect(dup.state.offers).toHaveLength(1);
+  });
+
+  it("tap in the app and 'press 1' at the same moment give one owner and one greeting", () => {
+    const j = journal();
+    let s = start();
+    const a = j.add(accept(s, { agentId: MARIUSZ, at: T0 + 10_000, channel: "app" }));
+    s = a.state;
+    const b = j.add(accept(s, { agentId: MARIUSZ, at: T0 + 10_000, channel: "phone" }));
+    expect(a.reply).toBe("accepted");
+    expect(b.reply).toBe("already_taken");
+    expect(j.count("set_owner")).toBe(1);
+    expect(j.count("trigger_greeting")).toBe(1);
+  });
+
+  it("two agents accepting the same broadcast at the same millisecond: first processed wins", () => {
+    const candidates = [MARIUSZ, DYMITR, RENATA];
+    let s = receive(null, { leadId: LEAD, at: T0, candidates, oncallId: PATRYK }).state;
+    s = decline(s, { agentId: MARIUSZ, at: T0 + 1_000, candidates, oncallId: PATRYK }).state;
+    const at = T0 + 20_000;
+    const j = journal();
+    const d = j.add(accept(s, { agentId: DYMITR, at, channel: "app" }));
+    const r = j.add(accept(d.state, { agentId: RENATA, at, channel: "app" }));
+    expect(d.reply).toBe("accepted");
+    expect(r.reply).toBe("already_taken");
+    expect(r.state.ownerId).toBe(DYMITR);
+    expect(j.count("set_owner")).toBe(1);
+    // Renata's pending broadcast offer was withdrawn when Dymitr accepted.
+    expect(ofType(d.effects, "cancel_offer").map((e) => e.agentId)).toEqual([RENATA]);
+  });
+
+  it("the alarm firing twice does not expire anything twice", () => {
+    const first = alarm(start(), { at: T0 + EXCLUSIVE_MS, candidates: [MARIUSZ, DYMITR], oncallId: PATRYK });
+    const second = alarm(first.state, { at: T0 + EXCLUSIVE_MS + 10, candidates: [MARIUSZ, DYMITR], oncallId: PATRYK });
+    expect(ofType(second.effects, "notify_offer")).toHaveLength(0);
+    expect(second.effects.filter((e) => e.type === "event")).toHaveLength(0);
+    expect(ofType(second.effects, "set_alarm")[0]?.at).toBe(T0 + EXCLUSIVE_MS + BROADCAST_MS);
+  });
+});
+
+describe("escalation to on-call", () => {
+  it("no eligible agent: the lead goes straight to on-call", () => {
+    const r = receive(null, { leadId: LEAD, at: T0, candidates: [], oncallId: PATRYK });
+    expect(r.state.status).toBe("oncall");
+    expect(r.state.ownerId).toBe(PATRYK);
+    expect(ofType(r.effects, "alert_oncall")[0]?.reason).toBe("no_eligible_agent");
+    expect(ofType(r.effects, "set_owner")).toEqual([{ type: "set_owner", agentId: PATRYK }]);
+  });
+
+  it("nobody takes it in 5 minutes: on-call after the broadcast", () => {
+    const c = [MARIUSZ, DYMITR];
+    let s = receive(null, { leadId: LEAD, at: T0, candidates: c, oncallId: PATRYK }).state;
+    s = alarm(s, { at: T0 + EXCLUSIVE_MS, candidates: c, oncallId: PATRYK }).state;
+    const r = alarm(s, { at: T0 + EXCLUSIVE_MS + BROADCAST_MS, candidates: c, oncallId: PATRYK });
+    expect(r.state.status).toBe("oncall");
+    expect(r.state.ownerId).toBe(PATRYK);
+    expect(ofType(r.effects, "alert_oncall")[0]?.reason).toBe("queue_exhausted");
+  });
+
+  it("both agents decline: on-call without waiting", () => {
+    const c = [MARIUSZ, DYMITR];
+    let s = receive(null, { leadId: LEAD, at: T0, candidates: c, oncallId: PATRYK }).state;
+    s = decline(s, { agentId: MARIUSZ, at: T0 + 5_000, candidates: c, oncallId: PATRYK }).state;
+    expect(s.status).toBe("broadcast");
+    const r = decline(s, { agentId: DYMITR, at: T0 + 9_000, candidates: c, oncallId: PATRYK });
+    expect(r.state.status).toBe("oncall");
+    expect(r.state.ownerId).toBe(PATRYK);
+  });
+
+  it("a decline from the only candidate goes to on-call, not back to the same agent", () => {
+    const c = [MARIUSZ];
+    const s = receive(null, { leadId: LEAD, at: T0, candidates: c, oncallId: PATRYK }).state;
+    const r = decline(s, { agentId: MARIUSZ, at: T0 + 3_000, candidates: c, oncallId: PATRYK });
+    expect(r.state.status).toBe("oncall");
+    expect(ofType(r.effects, "notify_offer")).toHaveLength(0);
+  });
+});

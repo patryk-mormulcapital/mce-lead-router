@@ -1,0 +1,255 @@
+/**
+ * Durable Object: one instance per Pipedrive lead (id = idFromName(leadId)).
+ * All requests for a lead are processed one at a time here, so the first valid
+ * accept wins and duplicate webhooks land on the same state.
+ */
+import { DurableObject } from "cloudflare:workers";
+import { accept, alarm, decline, receive, type Channel, type Effect, type LeadState, type Result } from "./core";
+import { candidates, type AgentSnapshot } from "./eligibility";
+import type { Env } from "./env";
+
+interface Meta {
+  leadId: string;
+  source: string | null;
+  language: string;
+}
+
+interface PendingSideEffects {
+  ownerAgentId?: string;
+  greetingAgentId?: string;
+  attempts: number;
+}
+
+const RETRY_MS = 60_000;
+
+export class LeadRouter extends DurableObject<Env> {
+  private async load(): Promise<{ state: LeadState | null; meta: Meta | null; pending: PendingSideEffects | null }> {
+    const [state, meta, pending] = await Promise.all([
+      this.ctx.storage.get<LeadState>("state"),
+      this.ctx.storage.get<Meta>("meta"),
+      this.ctx.storage.get<PendingSideEffects>("pending"),
+    ]);
+    return { state: state ?? null, meta: meta ?? null, pending: pending ?? null };
+  }
+
+  private now(requested?: number): number {
+    return this.env.ALLOW_TEST_CLOCK === "1" && typeof requested === "number" ? requested : Date.now();
+  }
+
+  async receiveLead(input: { leadId: string; source?: string; language?: string; at?: number }): Promise<Result["reply"] | "offered" | "oncall"> {
+    const at = this.now(input.at);
+    const { state } = await this.load();
+    const meta: Meta = { leadId: input.leadId, source: input.source ?? null, language: input.language ?? "pl" };
+    if (!state) await this.ctx.storage.put("meta", meta);
+    const result = receive(state, {
+      leadId: input.leadId,
+      at,
+      candidates: state ? [] : await this.candidates(meta.language, at),
+      oncallId: this.env.ONCALL_AGENT_ID,
+    });
+    await this.commit(result, at, meta);
+    if (result.reply) return result.reply;
+    return result.state.status === "oncall" ? "oncall" : "offered";
+  }
+
+  async acceptOffer(input: { agentId: string; channel: Channel; at?: number }): Promise<NonNullable<Result["reply"]>> {
+    const at = this.now(input.at);
+    const { state, meta } = await this.load();
+    if (!state || !meta) return "no_offer";
+    const result = accept(state, { agentId: input.agentId, at, channel: input.channel });
+    await this.commit(result, at, meta);
+    return result.reply ?? "no_offer";
+  }
+
+  async declineOffer(input: { agentId: string; at?: number }): Promise<NonNullable<Result["reply"]>> {
+    const at = this.now(input.at);
+    const { state, meta } = await this.load();
+    if (!state || !meta) return "no_offer";
+    const result = decline(state, { agentId: input.agentId, at, candidates: await this.candidates(meta.language, at), oncallId: this.env.ONCALL_AGENT_ID });
+    await this.commit(result, at, meta);
+    return result.reply ?? "no_offer";
+  }
+
+  /** Test-only: run the alarm logic as if it fired at `at` (ALLOW_TEST_CLOCK=1). */
+  async advanceTo(at: number): Promise<void> {
+    if (this.env.ALLOW_TEST_CLOCK !== "1") throw new Error("test clock disabled");
+    await this.runAlarm(at);
+  }
+
+  async getState(): Promise<LeadState | null> {
+    return (await this.load()).state;
+  }
+
+  override async alarm(): Promise<void> {
+    await this.runAlarm(Date.now());
+  }
+
+  private async runAlarm(at: number): Promise<void> {
+    const { state, meta, pending } = await this.load();
+    if (pending) await this.flushPending(pending, at, meta?.leadId ?? "");
+    if (!state || !meta) return;
+    const result = alarm(state, { at, candidates: await this.candidates(meta.language, at), oncallId: this.env.ONCALL_AGENT_ID });
+    await this.commit(result, at, meta);
+  }
+
+  private async candidates(language: string, at: number): Promise<string[]> {
+    return candidates(await loadAgents(this.env.DB, at), language, at);
+  }
+
+  /** Persist state first, then mirror to D1, then run external side effects. */
+  private async commit(result: Result, at: number, meta: Meta): Promise<void> {
+    await this.ctx.storage.put("state", result.state);
+    const db = this.env.DB;
+    const s = result.state;
+    const stmts: D1PreparedStatement[] = [
+      db
+        .prepare(
+          `INSERT INTO leads (pipedrive_lead_id, received_at, source, language, state, owner_agent_id, assigned_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+           ON CONFLICT(pipedrive_lead_id) DO UPDATE SET state = ?5, owner_agent_id = ?6, assigned_at = ?7`,
+        )
+        .bind(s.leadId, s.receivedAt, meta.source, meta.language, s.status, s.ownerId ?? null, s.assignedAt ?? null),
+      ...s.offers.map((o) =>
+        db
+          .prepare(
+            `INSERT INTO offers (id, lead_id, agent_id, phase, created_at, expires_at, status, responded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET status = ?7, responded_at = ?8`,
+          )
+          .bind(o.id, s.leadId, o.agentId, o.phase, o.createdAt, o.expiresAt, o.status, o.respondedAt ?? null),
+      ),
+      ...result.effects
+        .filter((e): e is Extract<Effect, { type: "event" }> => e.type === "event")
+        .map((e) =>
+          db
+            .prepare(`INSERT OR IGNORE INTO events (lead_id, agent_id, type, payload, at, idempotency_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6)`)
+            .bind(s.leadId, e.agentId ?? null, e.name, e.data ? JSON.stringify(e.data) : null, at, e.key),
+        ),
+    ];
+    await db.batch(stmts);
+
+    const pending: PendingSideEffects = (await this.ctx.storage.get<PendingSideEffects>("pending")) ?? { attempts: 0 };
+    for (const e of result.effects) {
+      switch (e.type) {
+        case "set_alarm":
+          await this.ctx.storage.setAlarm(e.at);
+          break;
+        case "clear_alarm":
+          await this.ctx.storage.deleteAlarm();
+          break;
+        case "notify_offer":
+          await postHook(this.env.OFFER_WEBHOOK_URL, { leadId: s.leadId, agentId: e.agentId, offerId: e.offerId, phase: e.phase, expiresAt: e.expiresAt });
+          break;
+        case "cancel_offer":
+          break; // the app polls offers; push "withdrawn" comes with stage 3
+        case "alert_oncall":
+          await postHook(this.env.ONCALL_WEBHOOK_URL, { leadId: s.leadId, reason: e.reason });
+          break;
+        case "set_owner":
+          pending.ownerAgentId = e.agentId;
+          break;
+        case "trigger_greeting":
+          pending.greetingAgentId = e.agentId;
+          break;
+        case "event":
+          break;
+      }
+    }
+    if (pending.ownerAgentId || pending.greetingAgentId) await this.flushPending(pending, at, s.leadId);
+  }
+
+  /** Pipedrive owner first, then the client greeting; failures are retried by the alarm every 60 s. */
+  private async flushPending(pending: PendingSideEffects, at: number, leadId: string): Promise<void> {
+    if (pending.ownerAgentId) {
+      const ok = await setPipedriveOwner(this.env, leadId, pending.ownerAgentId);
+      await logEvent(this.env.DB, leadId, pending.ownerAgentId, ok ? "pipedrive.owner_set" : "pipedrive.owner_set_failed", at, ok ? `owner:${leadId}` : `ownerfail:${leadId}:${pending.attempts}`);
+      if (ok) delete pending.ownerAgentId;
+    }
+    if (!pending.ownerAgentId && pending.greetingAgentId) {
+      const ok = await postHook(this.env.GREETING_WEBHOOK_URL, { leadId, agentId: pending.greetingAgentId });
+      if (ok) delete pending.greetingAgentId;
+    }
+    if (pending.ownerAgentId || pending.greetingAgentId) {
+      pending.attempts += 1;
+      await this.ctx.storage.put("pending", pending);
+      await this.ctx.storage.setAlarm(at + RETRY_MS);
+    } else {
+      await this.ctx.storage.delete("pending");
+    }
+  }
+}
+
+async function postHook(url: string | undefined, body: unknown): Promise<boolean> {
+  if (!url) return true; // not configured (local dev): nothing to do
+  try {
+    const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function setPipedriveOwner(env: Env, leadId: string, agentId: string): Promise<boolean> {
+  if (!env.PIPEDRIVE_TOKEN) return true; // local dev without token
+  try {
+    const r = await fetch(`${env.PIPEDRIVE_API_BASE}/leads/${encodeURIComponent(leadId)}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", "x-api-token": env.PIPEDRIVE_TOKEN },
+      body: JSON.stringify({ owner_id: Number(agentId) }),
+    });
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function logEvent(db: D1Database, leadId: string, agentId: string, type: string, at: number, key: string): Promise<void> {
+  await db
+    .prepare(`INSERT OR IGNORE INTO events (lead_id, agent_id, type, payload, at, idempotency_key) VALUES (?1, ?2, ?3, NULL, ?4, ?5)`)
+    .bind(leadId, agentId, type, at, key)
+    .run();
+}
+
+export async function loadAgents(db: D1Database, at: number): Promise<AgentSnapshot[]> {
+  const month = new Date(at).toISOString().slice(0, 7);
+  const monthStart = Date.parse(`${month}-01T00:00:00Z`);
+  const [agents, schedules, absences, pools, used, pendingExclusive, lastOffers] = await db.batch<Record<string, unknown>>([
+    db.prepare(`SELECT * FROM agents WHERE pilot = 1`),
+    db.prepare(`SELECT * FROM schedules`),
+    db.prepare(`SELECT * FROM absences`),
+    db.prepare(`SELECT agent_id, computed_limit FROM pools WHERE month = ?1`).bind(month),
+    db
+      .prepare(`SELECT owner_agent_id AS agent_id, COUNT(*) AS n FROM leads WHERE assigned_at >= ?1 AND is_spam = 0 AND owner_agent_id IS NOT NULL GROUP BY owner_agent_id`)
+      .bind(monthStart),
+    // Leads waiting in someone's exclusive window count as theirs, so two leads arriving together go to different agents.
+    db
+      .prepare(`SELECT agent_id, COUNT(*) AS n FROM offers WHERE phase = 'exclusive' AND status = 'pending' AND expires_at > ?1 GROUP BY agent_id`)
+      .bind(at),
+    db.prepare(`SELECT agent_id, MAX(created_at) AS last FROM offers WHERE phase = 'exclusive' GROUP BY agent_id`),
+  ]);
+  const by = <T>(rows: Record<string, unknown>[] | undefined, id: string) => (rows ?? []).filter((r) => r.agent_id === id) as T[];
+  return (agents?.results ?? []).map((a) => {
+    const id = String(a.id);
+    const pool = by<{ computed_limit: number }>(pools?.results, id)[0];
+    return {
+      id,
+      languages: JSON.parse(String(a.languages)) as string[],
+      status: a.status as AgentSnapshot["status"],
+      pauseUntil: (a.pause_until as number | null) ?? null,
+      pilot: a.pilot === 1,
+      overdueLimit: (a.overdue_limit as number | null) ?? null,
+      overdueCount: Number(a.overdue_count ?? 0),
+      schedule: by<{ weekday: number; start_min: number; end_min: number; valid_from: string; valid_to: string | null }>(schedules?.results, id).map((s) => ({
+        weekday: s.weekday,
+        startMin: s.start_min,
+        endMin: s.end_min,
+        validFrom: s.valid_from,
+        validTo: s.valid_to,
+      })),
+      absences: by<{ from_date: string; to_date: string }>(absences?.results, id).map((x) => ({ fromDate: x.from_date, toDate: x.to_date })),
+      poolUsed: Number(by<{ n: number }>(used?.results, id)[0]?.n ?? 0) + Number(by<{ n: number }>(pendingExclusive?.results, id)[0]?.n ?? 0),
+      poolLimit: pool?.computed_limit ?? 0,
+      lastOfferAt: by<{ last: number }>(lastOffers?.results, id)[0]?.last ?? undefined,
+    };
+  });
+}

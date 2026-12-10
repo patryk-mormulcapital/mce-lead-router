@@ -1,0 +1,19 @@
+{
+  "name": "mce-lead-router",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MCE lead router: offers new leads to available agents, assigns the owner in Pipedrive after acceptance.",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.5.41",
+    "@cloudflare/workers-types": "^4.20260702.1",
+    "hono": "^5.0.1",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0",
+    "wrangler": "^3.114.17"
+  }
+}

@@ -1,0 +1,247 @@
+/**
+ * MCE Lead Router – core state machine (pure, no I/O).
+ *
+ * One LeadState per Pipedrive lead. Every handler takes the current state and an
+ * input, and returns the new state plus a list of effects for the caller
+ * (Durable Object) to execute: notify agents, set the alarm, set the owner in
+ * Pipedrive, trigger the client greeting, alert on-call.
+ *
+ * Guarantees enforced here (and tested in test/core.test.ts):
+ *  - a lead gets at most one owner (first valid accept wins, later accepts are rejected);
+ *  - a duplicate "lead received" does nothing;
+ *  - an accept after the offer expired is rejected;
+ *  - set_owner and trigger_greeting are emitted at most once per lead.
+ */
+
+export const EXCLUSIVE_MS = 300_000; // 5 min for the agent picked by rotation (Patryk, 10.12.2026)
+export const BROADCAST_MS = 300_000; // 5 min for all other eligible agents (Patryk, 10.12.2026)
+
+export type Phase = "exclusive" | "broadcast";
+export type LeadStatus = "exclusive" | "broadcast" | "assigned" | "oncall";
+export type OfferStatus = "pending" | "accepted" | "declined" | "expired" | "cancelled";
+export type Channel = "app" | "whatsapp" | "phone";
+
+export interface Offer {
+  id: string;
+  agentId: string;
+  phase: Phase;
+  createdAt: number;
+  expiresAt: number;
+  status: OfferStatus;
+  respondedAt?: number;
+}
+
+export interface LeadState {
+  leadId: string;
+  receivedAt: number;
+  status: LeadStatus;
+  offers: Offer[];
+  ownerId?: string;
+  assignedAt?: number;
+  ownerSetEmitted: boolean;
+  greetingEmitted: boolean;
+  duplicates: number;
+  rejectedAccepts: number;
+}
+
+/** Agent ids sorted by rotation priority (best first), already filtered for eligibility. */
+export type Candidates = string[];
+
+export type Effect =
+  | { type: "notify_offer"; agentId: string; offerId: string; phase: Phase; expiresAt: number }
+  | { type: "cancel_offer"; agentId: string; offerId: string }
+  | { type: "set_alarm"; at: number }
+  | { type: "clear_alarm" }
+  | { type: "set_owner"; agentId: string }
+  | { type: "trigger_greeting"; agentId: string }
+  | { type: "alert_oncall"; reason: "no_eligible_agent" | "queue_exhausted" }
+  | { type: "event"; name: string; key: string; agentId?: string; data?: Record<string, unknown> };
+
+export interface Result {
+  state: LeadState;
+  effects: Effect[];
+  /** Answer for the caller of accept / decline (shown in the app). */
+  reply?: "accepted" | "already_taken" | "offer_expired" | "no_offer" | "declined" | "ignored";
+}
+
+const offerId = (leadId: string, phase: Phase, agentId: string) => `${leadId}:${phase}:${agentId}`;
+
+function clone(s: LeadState): LeadState {
+  return { ...s, offers: s.offers.map((o) => ({ ...o })) };
+}
+
+function offeredAgents(s: LeadState): Set<string> {
+  return new Set(s.offers.map((o) => o.agentId));
+}
+
+function openBroadcast(s: LeadState, at: number, candidates: Candidates, oncallId: string, effects: Effect[]): void {
+  const already = offeredAgents(s);
+  const targets = candidates.filter((a) => !already.has(a));
+  if (targets.length === 0) {
+    escalate(s, at, oncallId, "queue_exhausted", effects);
+    return;
+  }
+  s.status = "broadcast";
+  const expiresAt = at + BROADCAST_MS;
+  for (const agentId of targets) {
+    const o: Offer = { id: offerId(s.leadId, "broadcast", agentId), agentId, phase: "broadcast", createdAt: at, expiresAt, status: "pending" };
+    s.offers.push(o);
+    effects.push({ type: "event", name: "offer.created", key: `offer:${o.id}`, agentId });
+    effects.push({ type: "notify_offer", agentId, offerId: o.id, phase: "broadcast", expiresAt });
+  }
+  effects.push({ type: "set_alarm", at: expiresAt });
+}
+
+function assign(s: LeadState, agentId: string, at: number, effects: Effect[]): void {
+  s.ownerId = agentId;
+  s.assignedAt = at;
+  effects.push({ type: "clear_alarm" });
+  if (!s.ownerSetEmitted) {
+    s.ownerSetEmitted = true;
+    effects.push({ type: "set_owner", agentId });
+  }
+  if (!s.greetingEmitted) {
+    s.greetingEmitted = true;
+    effects.push({ type: "trigger_greeting", agentId });
+    effects.push({ type: "event", name: "client.greeting_triggered", key: `greet:${s.leadId}`, agentId });
+  }
+}
+
+function escalate(s: LeadState, at: number, oncallId: string, reason: "no_eligible_agent" | "queue_exhausted", effects: Effect[]): void {
+  s.status = "oncall";
+  effects.push({ type: "event", name: "lead.escalated_oncall", key: `oncall:${s.leadId}`, agentId: oncallId, data: { reason } });
+  effects.push({ type: "alert_oncall", reason });
+  assign(s, oncallId, at, effects);
+}
+
+/** A new lead arrives (from the Zap). Duplicate posts are ignored. */
+export function receive(
+  prev: LeadState | null,
+  input: { leadId: string; at: number; candidates: Candidates; oncallId: string },
+): Result {
+  if (prev) {
+    const s = clone(prev);
+    s.duplicates += 1;
+    return {
+      state: s,
+      effects: [{ type: "event", name: "lead.duplicate_ignored", key: `dup:${s.leadId}:${s.duplicates}` }],
+      reply: "ignored",
+    };
+  }
+  const s: LeadState = {
+    leadId: input.leadId,
+    receivedAt: input.at,
+    status: "exclusive",
+    offers: [],
+    ownerSetEmitted: false,
+    greetingEmitted: false,
+    duplicates: 0,
+    rejectedAccepts: 0,
+  };
+  const effects: Effect[] = [{ type: "event", name: "lead.received", key: `recv:${s.leadId}` }];
+  const first = input.candidates[0];
+  if (!first) {
+    escalate(s, input.at, input.oncallId, "no_eligible_agent", effects);
+    return { state: s, effects };
+  }
+  const o: Offer = {
+    id: offerId(s.leadId, "exclusive", first),
+    agentId: first,
+    phase: "exclusive",
+    createdAt: input.at,
+    expiresAt: input.at + EXCLUSIVE_MS,
+    status: "pending",
+  };
+  s.offers.push(o);
+  effects.push({ type: "event", name: "offer.created", key: `offer:${o.id}`, agentId: first });
+  effects.push({ type: "notify_offer", agentId: first, offerId: o.id, phase: "exclusive", expiresAt: o.expiresAt });
+  effects.push({ type: "set_alarm", at: o.expiresAt });
+  return { state: s, effects };
+}
+
+/**
+ * Agent accepts (app tap, WhatsApp link or "press 1"). Calls are serialised by
+ * the Durable Object, so the first call that finds a pending, unexpired offer wins.
+ */
+export function accept(prev: LeadState, input: { agentId: string; at: number; channel: Channel }): Result {
+  const s = clone(prev);
+  const effects: Effect[] = [];
+  const reject = (reply: "already_taken" | "offer_expired" | "no_offer"): Result => {
+    s.rejectedAccepts += 1;
+    effects.push({
+      type: "event",
+      name: "offer.accept_rejected",
+      key: `accrej:${s.leadId}:${s.rejectedAccepts}`,
+      agentId: input.agentId,
+      data: { reason: reply, channel: input.channel },
+    });
+    return { state: s, effects, reply };
+  };
+
+  if (s.status === "assigned" || s.status === "oncall") return reject("already_taken");
+  const offer = s.offers.find((o) => o.agentId === input.agentId && o.phase === s.status);
+  if (!offer) return reject("no_offer");
+  if (offer.status !== "pending") return reject(offer.status === "expired" ? "offer_expired" : "no_offer");
+  if (input.at >= offer.expiresAt) return reject("offer_expired");
+
+  offer.status = "accepted";
+  offer.respondedAt = input.at;
+  s.status = "assigned";
+  effects.push({ type: "event", name: "offer.accepted", key: `acc:${s.leadId}`, agentId: input.agentId, data: { channel: input.channel, phase: offer.phase } });
+  for (const o of s.offers) {
+    if (o.status === "pending") {
+      o.status = "cancelled";
+      effects.push({ type: "cancel_offer", agentId: o.agentId, offerId: o.id });
+    }
+  }
+  assign(s, input.agentId, input.at, effects);
+  return { state: s, effects, reply: "accepted" };
+}
+
+/** Agent declines. In the exclusive phase the lead moves on at once. */
+export function decline(
+  prev: LeadState,
+  input: { agentId: string; at: number; candidates: Candidates; oncallId: string },
+): Result {
+  const s = clone(prev);
+  const effects: Effect[] = [];
+  const offer = s.offers.find((o) => o.agentId === input.agentId && o.phase === s.status && o.status === "pending");
+  if (!offer || input.at >= offer.expiresAt) return { state: s, effects, reply: "no_offer" };
+  offer.status = "declined";
+  offer.respondedAt = input.at;
+  effects.push({ type: "event", name: "offer.declined", key: `dec:${offer.id}`, agentId: input.agentId });
+
+  if (s.status === "exclusive") {
+    openBroadcast(s, input.at, input.candidates, input.oncallId, effects);
+  } else if (s.offers.every((o) => o.phase !== "broadcast" || o.status !== "pending")) {
+    effects.push({ type: "clear_alarm" });
+    escalate(s, input.at, input.oncallId, "queue_exhausted", effects);
+  }
+  return { state: s, effects, reply: "declined" };
+}
+
+/** The Durable Object alarm fired. Safe to call late, early or twice. */
+export function alarm(prev: LeadState, input: { at: number; candidates: Candidates; oncallId: string }): Result {
+  const s = clone(prev);
+  const effects: Effect[] = [];
+  if (s.status === "assigned" || s.status === "oncall") return { state: s, effects };
+
+  const current = s.offers.filter((o) => o.phase === s.status && o.status === "pending");
+  const due = current.filter((o) => input.at >= o.expiresAt);
+  if (due.length === 0) {
+    const next = Math.min(...current.map((o) => o.expiresAt));
+    if (Number.isFinite(next)) effects.push({ type: "set_alarm", at: next });
+    return { state: s, effects };
+  }
+  for (const o of due) {
+    o.status = "expired";
+    effects.push({ type: "event", name: "offer.expired", key: `exp:${o.id}`, agentId: o.agentId });
+    effects.push({ type: "cancel_offer", agentId: o.agentId, offerId: o.id });
+  }
+  if (s.status === "exclusive") {
+    openBroadcast(s, input.at, input.candidates, input.oncallId, effects);
+  } else if (current.every((o) => o.status !== "pending")) {
+    escalate(s, input.at, input.oncallId, "queue_exhausted", effects);
+  }
+  return { state: s, effects };
+}
