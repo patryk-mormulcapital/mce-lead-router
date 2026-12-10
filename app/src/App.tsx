@@ -152,6 +152,7 @@ function Home({ me, leads, onChange, onOpen }: { me: Me; leads: MyLead[]; onChan
           )}
         </div>
       </section>
+      <Notifications />
       <section className="card">
         <p className="label">Pool this month</p>
         <h2>{me.pool.used} / {me.pool.limit}</h2>
@@ -221,5 +222,66 @@ function Schedule({ me, onChange }: { me: Me; onChange: () => void }) {
         </div>
       </section>
     </>
+  );
+}
+
+function urlB64ToUint8Array(b64: string): Uint8Array {
+  const pad = "=".repeat((4 - (b64.length % 4)) % 4);
+  const raw = atob((b64 + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(raw, (ch) => ch.charCodeAt(0));
+}
+
+function Notifications() {
+  const supported = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+  const standalone = window.matchMedia("(display-mode: standalone)").matches || (navigator as unknown as { standalone?: boolean }).standalone === true;
+  const [state, setState] = useState<"unknown" | "on" | "off" | "blocked">("unknown");
+  const [msg, setMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!supported) return;
+    void (async () => {
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      if (Notification.permission === "denied") setState("blocked");
+      else if (sub) {
+        await api.pushSubscribe(sub.toJSON()); // keep the server copy fresh
+        setState("on");
+      } else setState("off");
+    })();
+  }, [supported]);
+
+  const enable = async () => {
+    setMsg(null);
+    const perm = await Notification.requestPermission();
+    if (perm !== "granted") return setState(perm === "denied" ? "blocked" : "off");
+    const reg = await navigator.serviceWorker.ready;
+    const { publicKey } = (await api.pushKey()).body;
+    const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToUint8Array(publicKey) as BufferSource });
+    const r = await api.pushSubscribe(sub.toJSON());
+    setState(r.status === 200 ? "on" : "off");
+  };
+  const test = async () => {
+    const r = await api.pushTest();
+    setMsg(r.body.delivered > 0 ? "Test sent – it should appear in a few seconds." : "No device received it – turn notifications on again.");
+  };
+
+  if (!supported || !standalone)
+    return (
+      <section className="card">
+        <p className="label">Notifications</p>
+        <p className="notice">Add MCE Agent to your home screen and open it from the icon to receive lead notifications.</p>
+      </section>
+    );
+  return (
+    <section className="card">
+      <p className="label">Notifications</p>
+      {state === "on" && <h2>On for this phone</h2>}
+      {state === "blocked" && <p className="notice">Notifications are blocked. Allow them for MCE Agent in the phone settings.</p>}
+      <div className="row">
+        {state !== "on" && state !== "blocked" && <button className="primary" onClick={enable}>Turn on notifications</button>}
+        {state === "on" && <button onClick={test}>Send test</button>}
+      </div>
+      {msg && <p className="muted small">{msg}</p>}
+    </section>
   );
 }

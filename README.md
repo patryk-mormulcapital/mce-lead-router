@@ -47,7 +47,7 @@ Deploy: GitHub Actions on push to `main` (tests, D1 migrations, `wrangler deploy
 
 ```bash
 npm install
-npm test            # 48 tests: core + worker (local D1 and Durable Object, no network)
+npm test            # 50 tests: core + worker (local D1 and Durable Object, no network)
 npm run typecheck
 ```
 

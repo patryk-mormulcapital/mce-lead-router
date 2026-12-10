@@ -27,6 +27,7 @@
     "wrangler": "^3.114.17"
   },
   "dependencies": {
+    "@pushforge/builder": "^2.0.5",
     "jose": "^6.3.1"
   }
 }
