@@ -35,10 +35,11 @@ export interface Overview {
   exceptions: { at: number; type: string; leadId: string; agent: string | null; detail: Record<string, unknown> }[];
   coverage: { language: string; days: { date: string; weekday: number; hours: number[] }[] }[];
 }
+type Partial3 = { reservations: number; companyReservations?: number; volume?: number; estCommission?: number };
 export interface AdminResults {
-  quarterLabel: string; year: string;
-  rows: { name: string; quarter: Totals; year: Totals }[];
-  total: { quarter: { reservations: number; volume: number; estCommission: number }; year: { reservations: number; volume: number; estCommission: number } };
+  quarterLabel: string; year: string; amounts: boolean;
+  rows: { name: string; quarter: Partial3; year: Partial3 }[];
+  total: { quarter: Partial3; year: Partial3 };
 }
 export interface MyLead { id: string; source: string | null; language: string; assigned_at: number }
 

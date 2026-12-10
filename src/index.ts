@@ -346,10 +346,18 @@ app.use("/api/admin/*", async (c, next) => {
 
 app.get("/api/admin/overview", async (c) => c.json(await overview(c.env)));
 
-/** Amounts: admin only (Paulina gets the panel without amounts). */
+/** Sales per agent. Amounts (volume, commission) only for the admin; Paulina gets counts only. */
 app.get("/api/admin/results", async (c) => {
-  if (c.get("role") !== "admin") return c.json({ error: "admin only" }, 403);
-  return c.json(await adminResults(c.env, madridToday()));
+  const r = await adminResults(c.env, madridToday());
+  if (c.get("role") === "admin") return c.json({ ...r, amounts: true });
+  const count = (t: { reservations: number; companyReservations?: number }) => ({ reservations: t.reservations, companyReservations: t.companyReservations ?? 0 });
+  return c.json({
+    quarterLabel: r.quarterLabel,
+    year: r.year,
+    amounts: false,
+    rows: r.rows.map((x) => ({ name: x.name, quarter: count(x.quarter), year: count(x.year) })),
+    total: { quarter: { reservations: r.total.quarter.reservations }, year: { reservations: r.total.year.reservations } },
+  });
 });
 
 /** Set a pool by hand for one agent and month (overrides the automatic pool). limit null = back to automatic. */

@@ -54,8 +54,10 @@ describe("admin and coordinator panel", () => {
   });
 
   it("amounts only for the admin", async () => {
-    expect((await get(PATRYK, "/api/admin/results")).status).toBe(200);
-    expect((await get(PAULINA, "/api/admin/results")).status).toBe(403);
+    expect(await (await get(PATRYK, "/api/admin/results")).text()).toMatch(/estCommission/);
+    const pau = await get(PAULINA, "/api/admin/results");
+    expect(pau.status).toBe(200);
+    expect(await pau.text()).not.toMatch(/estCommission|volume/);
     const o = await (await get(PAULINA, "/api/admin/overview")).text();
     expect(o).not.toMatch(/estCommission|volume/);
   });

@@ -559,7 +559,7 @@ function AdminView({ admin }: { admin: boolean }) {
     return () => clearInterval(t);
   }, [load]);
   if (!o) return <p className="muted center">Loading panel…</p>;
-  const sections: AdminSection[] = admin ? ["today", "agents", "coverage", "money"] : ["today", "agents", "coverage"];
+  const sections: AdminSection[] = ["today", "agents", "coverage", "money"];
   const live = o.agents.filter((a) => a.availableNow).length;
   return (
     <>
@@ -579,7 +579,7 @@ function AdminView({ admin }: { admin: boolean }) {
       {sec === "today" && <AdminToday o={o} />}
       {sec === "agents" && <AdminAgents o={o} admin={admin} onChange={load} />}
       {sec === "coverage" && <AdminCoverage o={o} />}
-      {sec === "money" && admin && <AdminMoney />}
+      {sec === "money" && <AdminMoney />}
     </>
   );
 }
@@ -709,19 +709,23 @@ function AdminMoney() {
   const [r, setR] = useState<AdminResults | null>(null);
   useEffect(() => void api.adminResults().then((x) => setR(x.body)), []);
   if (!r) return <p className="muted center">Loading…</p>;
+  const m = r.amounts;
   return (
     <section className="card">
-      <p className="eyebrow">{r.quarterLabel} · only you see amounts</p>
+      <p className="eyebrow">{r.quarterLabel}{m ? " · only you see amounts" : ""}</p>
       <table className="rank">
-        <thead><tr><th>Agent</th><th>Sales</th><th>Volume</th><th>Agent comm.</th></tr></thead>
+        <thead><tr><th>Agent</th><th>Sales</th>{m ? <><th>Volume</th><th>Agent comm.</th></> : <><th>Company leads</th><th>{r.year}</th></>}</tr></thead>
         <tbody>
           {r.rows.map((x) => (
-            <tr key={x.name}><td>{x.name}</td><td>{x.quarter.reservations}</td><td>{eur(x.quarter.volume)}</td><td>{eur(x.quarter.estCommission)}</td></tr>
+            <tr key={x.name}>
+              <td>{x.name}</td><td>{x.quarter.reservations}</td>
+              {m ? <><td>{eur(x.quarter.volume ?? 0)}</td><td>{eur(x.quarter.estCommission ?? 0)}</td></> : <><td>{x.quarter.companyReservations ?? 0}</td><td>{x.year.reservations}</td></>}
+            </tr>
           ))}
-          <tr className="me"><td>Total</td><td>{r.total.quarter.reservations}</td><td>{eur(r.total.quarter.volume)}</td><td>{eur(r.total.quarter.estCommission)}</td></tr>
+          <tr className="me"><td>Total</td><td>{r.total.quarter.reservations}</td>{m ? <><td>{eur(r.total.quarter.volume ?? 0)}</td><td>{eur(r.total.quarter.estCommission ?? 0)}</td></> : <><td /><td>{r.total.year.reservations}</td></>}</tr>
         </tbody>
       </table>
-      <p className="small muted">{r.year}: {r.total.year.reservations} sales · {eur(r.total.year.volume)} · agents {eur(r.total.year.estCommission)}</p>
+      {m && <p className="small muted">{r.year}: {r.total.year.reservations} sales · {eur(r.total.year.volume ?? 0)} · agents {eur(r.total.year.estCommission ?? 0)}</p>}
     </section>
   );
 }
