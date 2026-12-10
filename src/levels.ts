@@ -110,3 +110,9 @@ export function reviewQuarter(cfg: DeskConfig, r: QuarterResult, opts: { calibra
     endOfCooperationReview: r.level === "L1" && to === "L1" && r.daysSinceLastReservation >= cfg.noReservationDaysLimit,
   };
 }
+
+/**
+ * Languages served by a single agent: no rotation, every lead stays with that agent
+ * (NL → Karol van der Linden, Patryk 10.12.2026). Pools and levels do not apply.
+ */
+export const STICKY_BY_LANGUAGE: Record<string, string> = { nl: "34256295" };

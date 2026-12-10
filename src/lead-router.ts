@@ -5,7 +5,8 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import { accept, alarm, callCheck, callStarted, decline, receive, type Channel, type Effect, type LeadState, type Result } from "./core";
-import { candidates, nextSlotStart, type AgentSnapshot } from "./eligibility";
+import { candidates, isEligible, nextSlotStart, type AgentSnapshot } from "./eligibility";
+import { STICKY_BY_LANGUAGE } from "./levels";
 import type { Env } from "./env";
 import { pushToAgent } from "./push";
 
@@ -43,7 +44,7 @@ export class LeadRouter extends DurableObject<Env> {
     const meta: Meta = { leadId: input.leadId, source: input.source ?? null, language: input.language ?? "pl" };
     if (!state) await this.ctx.storage.put("meta", meta);
     const pool = state ? { candidates: [], nextSlotAt: null } : await this.pool(meta.language, at);
-    const result = receive(state, { leadId: input.leadId, at, ...pool, oncallId: this.env.ONCALL_AGENT_ID });
+    const result = receive(state, { leadId: input.leadId, at, ...pool, oncallId: this.env.ONCALL_AGENT_ID, stickyAgentId: STICKY_BY_LANGUAGE[meta.language] });
     await this.commit(result, at, meta);
     if (result.reply) return result.reply;
     return result.state.status === "oncall" ? "oncall" : result.state.status === "queued" ? "queued" : "offered";
@@ -108,6 +109,12 @@ export class LeadRouter extends DurableObject<Env> {
 
   private async pool(language: string, at: number): Promise<{ candidates: string[]; nextSlotAt: number | null }> {
     const agents = await loadAgents(this.env.DB, at);
+    const sticky = STICKY_BY_LANGUAGE[language];
+    if (sticky) {
+      // Single-agent desk: only that agent, schedule and pauses respected, no pool limit.
+      const own = agents.filter((a) => a.id === sticky);
+      return { candidates: own.filter((a) => isEligible(a, language, at)).map((a) => a.id), nextSlotAt: nextSlotStart(own, language, at) };
+    }
     return { candidates: candidates(agents, language, at), nextSlotAt: nextSlotStart(agents, language, at) };
   }
 

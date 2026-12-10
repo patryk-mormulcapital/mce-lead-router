@@ -314,3 +314,48 @@ describe("daytime leads: tap Call within 5 minutes of taking the lead (Patryk, 1
     expect(callStarted(o.state, { agentId: PATRYK, at: T0 + 1_000 }).reply).toBe("accepted");
   });
 });
+
+describe("NL desk: single agent, no rotation, the lead always stays with Karol (Patryk, 10.12.2026)", () => {
+  const KAROL = "34256295";
+  const start = () => receive(null, { leadId: LEAD, at: T0, candidates: [KAROL], oncallId: PATRYK, stickyAgentId: KAROL });
+
+  it("offered to Karol; taken -> call rule applies, no greeting from the router (NL Zap introduces him)", () => {
+    const r = start();
+    expect(ofType(r.effects, "notify_offer").map((e) => e.agentId)).toEqual([KAROL]);
+    const a = accept(r.state, { agentId: KAROL, at: T0 + 30_000, channel: "app" });
+    expect(a.state.callDeadline).toBe(T0 + 30_000 + CALL_TAP_MS);
+    const c = callStarted(a.state, { agentId: KAROL, at: T0 + 40_000 });
+    expect(c.state.callConfirmed).toBe(true);
+    expect(ofType(c.effects, "trigger_greeting")).toHaveLength(0);
+  });
+
+  it("not taken in 5 min: still assigned to Karol, alert to on-call, never to Patryk as owner", () => {
+    const r = alarm(start().state, { at: T0 + EXCLUSIVE_MS, candidates: [KAROL], oncallId: PATRYK });
+    expect(r.state.status).toBe("assigned");
+    expect(r.state.ownerId).toBe(KAROL);
+    expect(ofType(r.effects, "set_owner")).toEqual([{ type: "set_owner", agentId: KAROL }]);
+    expect(ofType(r.effects, "alert_oncall")).toEqual([{ type: "alert_oncall", reason: "sticky_not_taken" }]);
+    expect(r.state.callDeadline).toBe(T0 + EXCLUSIVE_MS + CALL_TAP_MS);
+  });
+
+  it("declined: stays with Karol", () => {
+    const r = decline(start().state, { agentId: KAROL, at: T0 + 10_000, candidates: [KAROL], oncallId: PATRYK });
+    expect(r.state.ownerId).toBe(KAROL);
+  });
+
+  it("no Call tap in 5 min: alert only, the lead is not moved", () => {
+    const a = accept(start().state, { agentId: KAROL, at: T0 + 30_000, channel: "app" });
+    const r = callCheck(a.state, { at: T0 + 30_000 + CALL_TAP_MS, callFound: false, candidates: [KAROL], oncallId: PATRYK });
+    expect(r.state.ownerId).toBe(KAROL);
+    expect(r.state.status).toBe("assigned");
+    expect(ofType(r.effects, "alert_oncall")).toEqual([{ type: "alert_oncall", reason: "late_call" }]);
+    expect(ofType(r.effects, "set_owner")).toHaveLength(0);
+    expect(ofType(r.effects, "notify_offer")).toHaveLength(0);
+  });
+
+  it("night: queued without the neutral ack (NL Zap already texts the client)", () => {
+    const r = receive(null, { leadId: LEAD, at: T0, candidates: [], oncallId: PATRYK, nextSlotAt: T0 + 3_600_000, stickyAgentId: KAROL });
+    expect(r.state.status).toBe("queued");
+    expect(ofType(r.effects, "client_ack")).toHaveLength(0);
+  });
+});
