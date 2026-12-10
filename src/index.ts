@@ -12,12 +12,13 @@ import type { Channel } from "./core";
 import type { Env } from "./env";
 import { loadAgents } from "./lead-router";
 import { pushToAgent, vapid } from "./push";
+import { adminResults, overview } from "./admin";
 import { cachedReservations, periods, totals, daysWithoutReservation } from "./results";
 import { STICKY_BY_LANGUAGE, PL_DESK, type Level } from "./levels";
 
 export { LeadRouter } from "./lead-router";
 
-const app = new Hono<{ Bindings: Env; Variables: { agentId: string } }>();
+const app = new Hono<{ Bindings: Env; Variables: { agentId: string; role: string } }>();
 
 const stub = (env: Env, leadId: string) => env.LEAD_ROUTER.get(env.LEAD_ROUTER.idFromName(leadId));
 const testAt = (env: Env, body: { at?: unknown }) => (env.ALLOW_TEST_CLOCK === "1" && typeof body.at === "number" ? body.at : undefined);
@@ -64,9 +65,10 @@ async function agentEmail(c: { env: Env; req: { header: (n: string) => string | 
 app.use("/api/*", async (c, next) => {
   const email = await agentEmail(c);
   if (!email) return c.json({ error: "not signed in" }, 401);
-  const row = await c.env.DB.prepare(`SELECT id FROM agents WHERE lower(email) = ?1`).bind(email).first<{ id: string }>();
+  const row = await c.env.DB.prepare(`SELECT id, role FROM agents WHERE lower(email) = ?1`).bind(email).first<{ id: string; role: string }>();
   if (!row) return c.json({ error: "not an agent" }, 403);
   c.set("agentId", row.id);
+  c.set("role", row.role ?? "agent");
   await next();
 });
 
@@ -113,7 +115,7 @@ app.get("/api/me", async (c) => {
   const snap = (await loadAgents(db, now)).find((a) => a.id === id);
   const a = agent?.results[0] ?? {};
   return c.json({
-    agent: { id, name: a.name, languages: JSON.parse(String(a.languages ?? "[]")), status: a.status, pauseUntil: a.pause_until ?? null },
+    agent: { id, name: a.name, role: c.get("role"), languages: JSON.parse(String(a.languages ?? "[]")), status: a.status, pauseUntil: a.pause_until ?? null },
     pool: { used: snap?.poolUsed ?? 0, limit: snap?.poolLimit ?? 0 },
     schedule: schedule?.results ?? [],
     absences: absences?.results ?? [],
@@ -333,6 +335,40 @@ app.get("/api/leads/:leadId/contact", async (c) => {
     phone = (phones.find((p) => p.primary) ?? phones[0])?.value ?? null;
   }
   return c.json({ name: lead.data?.title ?? null, phone });
+});
+
+// ---- Admin (Patryk) and coordinator (Paulina) ---------------------------------
+
+app.use("/api/admin/*", async (c, next) => {
+  if (c.get("role") !== "admin" && c.get("role") !== "coordinator") return c.json({ error: "admin or coordinator only" }, 403);
+  await next();
+});
+
+app.get("/api/admin/overview", async (c) => c.json(await overview(c.env)));
+
+/** Amounts: admin only (Paulina gets the panel without amounts). */
+app.get("/api/admin/results", async (c) => {
+  if (c.get("role") !== "admin") return c.json({ error: "admin only" }, 403);
+  return c.json(await adminResults(c.env, madridToday()));
+});
+
+/** Set a pool by hand for one agent and month (overrides the automatic pool). limit null = back to automatic. */
+app.put("/api/admin/pools", async (c) => {
+  if (c.get("role") !== "admin") return c.json({ error: "admin only" }, 403);
+  const b = await c.req.json<{ agentId?: string; month?: string; limit?: number | null }>().catch(() => ({}) as Record<string, unknown>);
+  if (typeof b.agentId !== "string" || typeof b.month !== "string" || !/^\d{4}-\d{2}$/.test(b.month)) return c.json({ error: "agentId and month (YYYY-MM) required" }, 400);
+  if (b.limit === null) {
+    await c.env.DB.prepare(`DELETE FROM pools WHERE agent_id = ?1 AND month = ?2`).bind(b.agentId, b.month).run();
+    return c.json({ ok: true, automatic: true });
+  }
+  if (typeof b.limit !== "number" || b.limit < 0 || b.limit > 500) return c.json({ error: "limit 0–500" }, 400);
+  await c.env.DB.prepare(
+    `INSERT INTO pools (agent_id, month, base_limit, computed_limit) VALUES (?1, ?2, ?3, ?3)
+     ON CONFLICT(agent_id, month) DO UPDATE SET base_limit = ?3, computed_limit = ?3`,
+  )
+    .bind(b.agentId, b.month, Math.round(b.limit))
+    .run();
+  return c.json({ ok: true });
 });
 
 export default app;

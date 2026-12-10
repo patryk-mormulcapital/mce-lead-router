@@ -48,7 +48,9 @@ describe("quarterly review, PL desk", () => {
 
   it("monthly pool scales with scheduled hours", () => {
     expect(monthlyPool(PL_DESK.levels.L1, 40)).toBe(50);
-    expect(monthlyPool(PL_DESK.levels.L1, 20)).toBe(25);
+    expect(monthlyPool(PL_DESK.levels.L1, 20)).toBe(40);
+    expect(monthlyPool(PL_DESK.levels.L2, 30)).toBe(73);
+    expect(monthlyPool(PL_DESK.levels.L1, 0)).toBe(0);
     expect(monthlyPool(PL_DESK.levels.L3, 100)).toBe(110); // never above the level cap
   });
 });

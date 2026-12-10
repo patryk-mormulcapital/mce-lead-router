@@ -6,7 +6,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { accept, alarm, callCheck, callStarted, decline, receive, type Channel, type Effect, type LeadState, type Result } from "./core";
 import { candidates, isEligible, nextSlotStart, type AgentSnapshot } from "./eligibility";
-import { STICKY_BY_LANGUAGE } from "./levels";
+import { monthlyPool, PL_DESK, STICKY_BY_LANGUAGE, weeklyServiceHours, type Level } from "./levels";
 import type { Env } from "./env";
 import { pushToAgent } from "./push";
 
@@ -23,6 +23,18 @@ interface PendingSideEffects {
 }
 
 const RETRY_MS = 60_000;
+
+const ALERTS: Record<Extract<Effect, { type: "alert_oncall" }>["reason"], string> = {
+  no_eligible_agent: "Lead to on-call – nobody available",
+  queue_exhausted: "Lead to on-call – nobody took it",
+  sticky_not_taken: "Lead not taken in time – stays with its agent",
+  late_call: "No call within 5 min – lead stays with its agent",
+};
+
+async function agentName(db: D1Database, id?: string): Promise<string> {
+  if (!id) return "Agent";
+  return (await db.prepare(`SELECT name FROM agents WHERE id = ?1`).bind(id).first<{ name: string }>())?.name ?? "Agent";
+}
 
 export class LeadRouter extends DurableObject<Env> {
   private async load(): Promise<{ state: LeadState | null; meta: Meta | null; pending: PendingSideEffects | null }> {
@@ -107,6 +119,21 @@ export class LeadRouter extends DurableObject<Env> {
     await this.commit(result, at, meta);
   }
 
+  /** Push to the on-call person and to every admin / coordinator (Paulina). No amounts in the text. */
+  private async alertStaff(title: string, s: LeadState, meta: Meta): Promise<void> {
+    const { results } = await this.env.DB.prepare(`SELECT id FROM agents WHERE role IN ('admin','coordinator') OR id = ?1`).bind(this.env.ONCALL_AGENT_ID).all<{ id: string }>();
+    const owner = s.ownerId ? await agentName(this.env.DB, s.ownerId) : "nobody";
+    for (const { id } of results) {
+      await pushToAgent(this.env.DB, id, {
+        title,
+        body: `${meta.source ?? "Form"} · ${meta.language.toUpperCase()} · owner: ${owner}`,
+        url: "/?tab=admin",
+        tag: `alert:${s.leadId}`,
+        ttlSeconds: 3600,
+      }).catch(() => 0);
+    }
+  }
+
   private async pool(language: string, at: number): Promise<{ candidates: string[]; nextSlotAt: number | null }> {
     const agents = await loadAgents(this.env.DB, at);
     const sticky = STICKY_BY_LANGUAGE[language];
@@ -175,6 +202,10 @@ export class LeadRouter extends DurableObject<Env> {
           break; // the app polls offers; push "withdrawn" comes with stage 3
         case "alert_oncall":
           await postHook(this.env.ONCALL_WEBHOOK_URL, { leadId: s.leadId, reason: e.reason });
+          await this.alertStaff(ALERTS[e.reason], s, meta);
+          break;
+        case "event":
+          if (e.name === "lead.reclaimed_no_call") await this.alertStaff(`${await agentName(this.env.DB, e.agentId)} did not call in time – lead offered to the others`, s, meta);
           break;
         case "set_owner":
           pending.ownerAgentId = e.agentId; // latest owner wins if the lead was taken back
@@ -186,8 +217,6 @@ export class LeadRouter extends DurableObject<Env> {
           break;
         case "trigger_greeting":
           pending.greetingAgentId = e.agentId;
-          break;
-        case "event":
           break;
       }
     }
@@ -268,7 +297,8 @@ async function logEvent(db: D1Database, leadId: string, agentId: string, type: s
 export async function loadAgents(db: D1Database, at: number): Promise<AgentSnapshot[]> {
   const month = new Date(at).toISOString().slice(0, 7);
   const monthStart = Date.parse(`${month}-01T00:00:00Z`);
-  const [agents, schedules, absences, pools, used, pendingExclusive, lastOffers] = await db.batch<Record<string, unknown>>([
+  const monthEnd = `${month}-31`;
+  const [agents, schedules, absences, pools, used, pendingExclusive, lastOffers, levels, lastPools] = await db.batch<Record<string, unknown>>([
     db.prepare(`SELECT * FROM agents WHERE pilot = 1`),
     db.prepare(`SELECT * FROM schedules`),
     db.prepare(`SELECT * FROM absences`),
@@ -281,11 +311,29 @@ export async function loadAgents(db: D1Database, at: number): Promise<AgentSnaps
       .prepare(`SELECT agent_id, COUNT(*) AS n FROM offers WHERE phase = 'exclusive' AND status = 'pending' AND expires_at > ?1 GROUP BY agent_id`)
       .bind(at),
     db.prepare(`SELECT agent_id, MAX(created_at) AS last FROM offers WHERE phase = 'exclusive' GROUP BY agent_id`),
+    // Level valid in this month (latest valid_from up to the month end).
+    db.prepare(`SELECT agent_id, level, MAX(valid_from) AS vf FROM agent_levels WHERE valid_from <= ?1 GROUP BY agent_id`).bind(monthEnd),
+    // Agents without a level (Patryk): keep the last pool set by hand.
+    db.prepare(`SELECT p.agent_id, p.computed_limit FROM pools p JOIN (SELECT agent_id, MAX(month) AS m FROM pools WHERE month <= ?1 GROUP BY agent_id) x ON x.agent_id = p.agent_id AND x.m = p.month`).bind(month),
   ]);
   const by = <T>(rows: Record<string, unknown>[] | undefined, id: string) => (rows ?? []).filter((r) => r.agent_id === id) as T[];
   return (agents?.results ?? []).map((a) => {
     const id = String(a.id);
-    const pool = by<{ computed_limit: number }>(pools?.results, id)[0];
+    const schedule = by<{ weekday: number; start_min: number; end_min: number; valid_from: string; valid_to: string | null }>(schedules?.results, id).map((s) => ({
+      weekday: s.weekday,
+      startMin: s.start_min,
+      endMin: s.end_min,
+      validFrom: s.valid_from,
+      validTo: s.valid_to,
+    }));
+    // Pool: a row set by hand for this month wins; otherwise level range scaled by the hours in the schedule;
+    // no level -> the last pool set by hand.
+    const manual = by<{ computed_limit: number }>(pools?.results, id)[0]?.computed_limit;
+    const level = by<{ level: Level }>(levels?.results, id)[0]?.level;
+    const date = new Date(at).toISOString().slice(0, 10);
+    const poolLimit =
+      manual ??
+      (level ? monthlyPool(PL_DESK.levels[level], weeklyServiceHours(schedule, date)) : by<{ computed_limit: number }>(lastPools?.results, id)[0]?.computed_limit ?? 0);
     return {
       id,
       languages: JSON.parse(String(a.languages)) as string[],
@@ -294,16 +342,10 @@ export async function loadAgents(db: D1Database, at: number): Promise<AgentSnaps
       pilot: a.pilot === 1,
       overdueLimit: (a.overdue_limit as number | null) ?? null,
       overdueCount: Number(a.overdue_count ?? 0),
-      schedule: by<{ weekday: number; start_min: number; end_min: number; valid_from: string; valid_to: string | null }>(schedules?.results, id).map((s) => ({
-        weekday: s.weekday,
-        startMin: s.start_min,
-        endMin: s.end_min,
-        validFrom: s.valid_from,
-        validTo: s.valid_to,
-      })),
+      schedule,
       absences: by<{ from_date: string; to_date: string }>(absences?.results, id).map((x) => ({ fromDate: x.from_date, toDate: x.to_date })),
       poolUsed: Number(by<{ n: number }>(used?.results, id)[0]?.n ?? 0) + Number(by<{ n: number }>(pendingExclusive?.results, id)[0]?.n ?? 0),
-      poolLimit: pool?.computed_limit ?? 0,
+      poolLimit,
       lastOfferAt: by<{ last: number }>(lastOffers?.results, id)[0]?.last ?? undefined,
     };
   });

@@ -2,7 +2,7 @@ export interface Offer { id: string; lead_id: string; phase: "exclusive" | "broa
 export interface Slot { weekday: number; start_min: number; end_min: number }
 export interface Absence { id: number; from_date: string; to_date: string; reason: string | null }
 export interface Me {
-  agent: { id: string; name: string; languages: string[]; status: "available" | "offline"; pauseUntil: number | null };
+  agent: { id: string; name: string; role: "agent" | "admin" | "coordinator"; languages: string[]; status: "available" | "offline"; pauseUntil: number | null };
   pool: { used: number; limit: number };
   schedule: Slot[];
   absences: Absence[];
@@ -23,6 +23,22 @@ export interface Team {
     team: { reservations: number; volume: number; minReservations: number | null; minVolume: number | null };
     standings: { name: string; me: boolean; reservations: number; volume: number }[];
   };
+}
+export interface AdminAgent {
+  id: string; name: string; languages: string[]; status: string; pauseUntil: number | null; availableNow: boolean; sticky: boolean; oncall: boolean;
+  level: { level: string; validFrom: string } | null; pool: { used: number; limit: number };
+  month: { offers: number; accepted: number; declined: number; expired: number; medianAcceptSec: number | null; callsStarted: number; callsWithin5min: number; reclaimed: number; lateCalls: number };
+}
+export interface Overview {
+  now: number; today: string; agents: AdminAgent[];
+  leads: { id: string; receivedAt: number; source: string | null; language: string; state: string; owner: string | null; assignedAt: number | null; callAfterSec: number | null; outcome: string | null; reclaimed: string[] }[];
+  exceptions: { at: number; type: string; leadId: string; agent: string | null; detail: Record<string, unknown> }[];
+  coverage: { language: string; days: { date: string; weekday: number; hours: number[] }[] }[];
+}
+export interface AdminResults {
+  quarterLabel: string; year: string;
+  rows: { name: string; quarter: Totals; year: Totals }[];
+  total: { quarter: { reservations: number; volume: number; estCommission: number }; year: { reservations: number; volume: number; estCommission: number } };
 }
 export interface MyLead { id: string; source: string | null; language: string; assigned_at: number }
 
@@ -50,6 +66,9 @@ export const api = {
   startCall: (leadId: string) => call<{ result: string }>(`/api/leads/${leadId}/call`, { method: "POST", body: "{}" }),
   outcome: (leadId: string, outcome: "answered" | "no_answer" | "wrong_number") =>
     call<{ ok: boolean }>(`/api/leads/${leadId}/outcome`, { method: "POST", body: JSON.stringify({ outcome }) }),
+  overview: () => call<Overview>("/api/admin/overview"),
+  adminResults: () => call<AdminResults>("/api/admin/results"),
+  setPool: (agentId: string, month: string, limit: number | null) => call("/api/admin/pools", { method: "PUT", body: JSON.stringify({ agentId, month, limit }) }),
   contact: (leadId: string) => call<{ name: string | null; phone: string | null }>(`/api/leads/${leadId}/contact`),
 };
 

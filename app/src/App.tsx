@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { api, pipedriveLeadUrl, type Me, type MyLead, type Offer, type Results, type Team } from "./api";
+import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { api, pipedriveLeadUrl, type AdminResults, type Me, type MyLead, type Offer, type Overview, type Results, type Team } from "./api";
 
-type Tab = "home" | "results" | "team" | "schedule";
+type Tab = "home" | "results" | "team" | "schedule" | "admin";
+const TAB_LABEL: Record<Tab, string> = { home: "Status", results: "Results", team: "Team", schedule: "Schedule", admin: "Admin" };
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 // <input type="time"> has no 24:00, so the end of the day is shown as 23:59 and saved as 24:00.
 const hhmm = (min: number) => (min >= 1440 ? "23:59" : `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`);
@@ -29,6 +30,7 @@ const Icon = {
   phone: <path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2" />,
   open: <path d="M14 4h6v6m0-6L10 14M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" />,
   bell: <path d="M6 16V11a6 6 0 1 1 12 0v5l2 2H4zM10 21h4" />,
+  admin: <path d="M12 3 4 6v6c0 4.5 3.4 8.3 8 9 4.6-.7 8-4.5 8-9V6zM9 12l2 2 4-4" />,
   trophy: <path d="M7 4h10v5a5 5 0 0 1-10 0zM7 6H4a3 3 0 0 0 3 4m10-4h3a3 3 0 0 1-3 4M12 14v4m-4 3h8" />,
 };
 const Svg = ({ d, size = 22 }: { d: ReactNode; size?: number }) => (
@@ -42,7 +44,7 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [offers, setOffers] = useState<Offer[]>([]);
   const [leads, setLeads] = useState<MyLead[]>([]);
-  const [tab, setTab] = useState<Tab>("home");
+  const [tab, setTab] = useState<Tab>(new URLSearchParams(location.search).get("tab") === "admin" ? "admin" : "home");
   const [taken, setTaken] = useState<{ id: string; fresh: boolean } | null>(null);
   const seenOffer = useRef<string | null>(null);
 
@@ -52,6 +54,7 @@ export function App() {
     if (r.status === 403) return setError("This account is not set up as an MCE agent yet.");
     setMe(r.body);
     setError(null);
+    if (r.body.agent.role === "coordinator") return; // Paulina: panel only, no offers or own leads
     const o = (await api.offers()).body.offers ?? [];
     setOffers(o);
     if (o[0] && seenOffer.current !== o[0].id) {
@@ -72,6 +75,9 @@ export function App() {
   }, [refresh]);
 
   const offer = offers[0];
+  const role = me?.agent.role ?? "agent";
+  const tabs: Tab[] = role === "coordinator" ? ["admin", "team"] : role === "admin" ? ["home", "results", "team", "schedule", "admin"] : ["home", "results", "team", "schedule"];
+  const current: Tab = tabs.includes(tab) ? tab : tabs[0]!;
   return (
     <div className="app">
       <header className="topbar">
@@ -87,22 +93,24 @@ export function App() {
           <OfferCard offer={offer} onDone={(leadId) => { setTaken({ id: leadId, fresh: true }); void refresh(); }} onRefresh={refresh} />
         ) : taken ? (
           <TakenLead leadId={taken.id} fresh={taken.fresh} onClose={() => { setTaken(null); void refresh(); }} />
-        ) : tab === "home" ? (
+        ) : current === "admin" ? (
+          <AdminView admin={role === "admin"} />
+        ) : current === "home" ? (
           <Home me={me} leads={leads} onChange={refresh} onOpen={(id) => setTaken({ id, fresh: false })} />
-        ) : tab === "results" ? (
+        ) : current === "results" ? (
           <ResultsView />
-        ) : tab === "team" ? (
+        ) : current === "team" ? (
           <TeamView />
         ) : (
           <Schedule me={me} onChange={refresh} />
         )}
       </main>
       {me && !offer && !taken && (
-        <nav className="tabbar">
-          {(["home", "results", "team", "schedule"] as Tab[]).map((t) => (
-            <button key={t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>
+        <nav className="tabbar" style={{ gridTemplateColumns: `repeat(${tabs.length}, 1fr)` }}>
+          {tabs.map((t) => (
+            <button key={t} className={current === t ? "on" : ""} onClick={() => setTab(t)}>
               <Svg d={Icon[t]} />
-              <span>{{ home: "Status", results: "Results", team: "Team", schedule: "Schedule" }[t]}</span>
+              <span>{TAB_LABEL[t]}</span>
             </button>
           ))}
         </nav>
@@ -522,6 +530,198 @@ function Notifications() {
       ) : (
         <button className="btn primary" onClick={enable}>Turn on notifications</button>
       )}
+    </section>
+  );
+}
+
+// ---- Admin / coordinator panel ----------------------------------------------------
+
+type AdminSection = "today" | "agents" | "coverage" | "money";
+const EXC: Record<string, string> = {
+  "lead.escalated_oncall": "Lead went to on-call",
+  "lead.reclaimed_no_call": "No call in time – lead moved on",
+  "call.late": "No call in 5 min (lead kept)",
+  "lead.sticky_assigned": "Not taken in time (lead kept)",
+  "offer.accept_rejected": "Late or double accept rejected",
+};
+const STATE: Record<string, string> = { queued: "Waiting for 9:00", exclusive: "Offered", broadcast: "Open to all", assigned: "Assigned", oncall: "On-call" };
+const OUTCOME: Record<string, string> = { answered: "answered", no_answer: "no answer", wrong_number: "wrong no." };
+const hm = (t: number) => new Date(t).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Madrid" });
+const dm = (t: number) => new Date(t).toLocaleDateString("en-GB", { day: "2-digit", month: "short", timeZone: "Europe/Madrid" });
+
+function AdminView({ admin }: { admin: boolean }) {
+  const [o, setO] = useState<Overview | null>(null);
+  const [sec, setSec] = useState<AdminSection>("today");
+  const load = useCallback(() => void api.overview().then((r) => setO(r.body)), []);
+  useEffect(() => {
+    load();
+    const t = setInterval(load, 20_000);
+    return () => clearInterval(t);
+  }, [load]);
+  if (!o) return <p className="muted center">Loading panel…</p>;
+  const sections: AdminSection[] = admin ? ["today", "agents", "coverage", "money"] : ["today", "agents", "coverage"];
+  const live = o.agents.filter((a) => a.availableNow).length;
+  return (
+    <>
+      <p className="greeting">{admin ? "Admin panel" : "Coordinator panel"}</p>
+      <section className="card hero">
+        <div className="hero-grid">
+          <div><p className="kpi light">{o.leads.filter((l) => l.receivedAt >= o.now - 86_400_000).length}</p><p className="small light">leads 24 h</p></div>
+          <div><p className="kpi light">{live}</p><p className="small light">agents live now</p></div>
+          <div><p className="kpi gold-text">{o.exceptions.filter((e) => e.at >= o.now - 86_400_000).length}</p><p className="small light">alerts 24 h</p></div>
+        </div>
+      </section>
+      <div className="segmented" style={{ gridTemplateColumns: `repeat(${sections.length}, 1fr)`, marginBottom: 12 }}>
+        {sections.map((s) => (
+          <button key={s} className={sec === s ? "on" : ""} onClick={() => setSec(s)}>{{ today: "Today", agents: "Agents", coverage: "Coverage", money: "Results" }[s]}</button>
+        ))}
+      </div>
+      {sec === "today" && <AdminToday o={o} />}
+      {sec === "agents" && <AdminAgents o={o} admin={admin} onChange={load} />}
+      {sec === "coverage" && <AdminCoverage o={o} />}
+      {sec === "money" && admin && <AdminMoney />}
+    </>
+  );
+}
+
+function AdminToday({ o }: { o: Overview }) {
+  return (
+    <>
+      <section className="card">
+        <p className="eyebrow">Alerts · 7 days</p>
+        {o.exceptions.length === 0 && <p className="small muted">Nothing to check.</p>}
+        {o.exceptions.slice(0, 30).map((e, i) => (
+          <a key={i} className="listitem" href={pipedriveLeadUrl(e.leadId)} target="_blank" rel="noreferrer">
+            <span><strong>{EXC[e.type] ?? e.type}</strong>{e.agent ? ` · ${e.agent}` : ""}</span>
+            <span className="muted">{dm(e.at)} {hm(e.at)}</span>
+          </a>
+        ))}
+      </section>
+      <section className="card">
+        <p className="eyebrow">Leads · 72 h</p>
+        {o.leads.length === 0 && <p className="small muted">No leads yet.</p>}
+        {o.leads.map((l) => (
+          <a key={l.id} className="listitem lead" href={pipedriveLeadUrl(l.id)} target="_blank" rel="noreferrer">
+            <span>
+              <strong>{hm(l.receivedAt)}</strong> {l.source ?? "Form"} · {l.language.toUpperCase()}
+              <br />
+              <span className="tiny muted">
+                {STATE[l.state] ?? l.state}
+                {l.owner ? ` · ${l.owner}` : ""}
+                {l.callAfterSec !== null ? ` · call after ${Math.max(1, Math.round(l.callAfterSec / 60))} min` : l.state === "assigned" ? " · no call yet" : ""}
+                {l.outcome ? ` · ${OUTCOME[l.outcome] ?? l.outcome}` : ""}
+                {l.reclaimed.length ? ` · moved from ${l.reclaimed.join(", ")}` : ""}
+              </span>
+            </span>
+            <span className="muted">{dm(l.receivedAt)} ›</span>
+          </a>
+        ))}
+      </section>
+    </>
+  );
+}
+
+function AdminAgents({ o, admin, onChange }: { o: Overview; admin: boolean; onChange: () => void }) {
+  const month = o.today.slice(0, 7);
+  return (
+    <>
+      {o.agents.map((a) => {
+        const state = a.availableNow ? "on" : a.pauseUntil && a.pauseUntil > o.now ? "paused" : "off";
+        return (
+          <section key={a.id} className="card">
+            <div className="split">
+              <div className="status-row" style={{ alignItems: "center" }}>
+                <span className={`dot ${state}`} style={{ marginTop: 0 }} />
+                <div>
+                  <h2 style={{ margin: 0 }}>{a.name}</h2>
+                  <p className="tiny muted" style={{ margin: 0 }}>
+                    {a.languages.map((l) => l.toUpperCase()).join(" / ")} · {state === "on" ? "live now" : state === "paused" ? "paused" : "not live now"}
+                    {a.oncall ? " · on-call" : ""}{a.sticky ? " · all NL leads" : ""}
+                  </p>
+                </div>
+              </div>
+              {a.level && <span className={`level ${a.level.level}`}>{a.level.level}</span>}
+            </div>
+            {!a.sticky && <PoolRow a={a} month={month} admin={admin} onChange={onChange} />}
+            <div className="stats">
+              <span><b>{a.month.accepted}</b>/{a.month.offers} taken</span>
+              <span><b>{a.month.declined}</b> declined</span>
+              <span><b>{a.month.expired}</b> expired</span>
+              <span><b>{a.month.medianAcceptSec ?? "–"}</b>{a.month.medianAcceptSec !== null ? " s" : ""} to take</span>
+              <span><b>{a.month.callsWithin5min}</b>/{a.month.callsStarted} called ≤ 5 min</span>
+              <span className={a.month.reclaimed + a.month.lateCalls ? "warn" : ""}><b>{a.month.reclaimed + a.month.lateCalls}</b> missed calls</span>
+            </div>
+          </section>
+        );
+      })}
+      <p className="tiny muted center">This month. Pools: level range scaled by weekly hours 9–20 (40 h = maximum).</p>
+    </>
+  );
+}
+
+function PoolRow({ a, month, admin, onChange }: { a: Overview["agents"][number]; month: string; admin: boolean; onChange: () => void }) {
+  const [edit, setEdit] = useState(false);
+  const [v, setV] = useState(String(a.pool.limit));
+  const pct = a.pool.limit ? Math.min(100, Math.round((a.pool.used / a.pool.limit) * 100)) : 0;
+  return (
+    <>
+      <div className="split" style={{ marginTop: 10 }}>
+        <span className="small">Pool {a.pool.used} / {a.pool.limit}</span>
+        {admin && !edit && <button className="link" onClick={() => setEdit(true)}>Change</button>}
+      </div>
+      {edit ? (
+        <div className="dates" style={{ gridTemplateColumns: "1fr auto auto" }}>
+          <input type="number" min={0} max={500} value={v} onChange={(e) => setV(e.target.value)} />
+          <button className="btn" onClick={async () => { await api.setPool(a.id, month, Number(v)); setEdit(false); onChange(); }}>Save</button>
+          <button className="btn" onClick={async () => { await api.setPool(a.id, month, null); setEdit(false); onChange(); }}>Auto</button>
+        </div>
+      ) : (
+        <div className="bar"><div style={{ width: `${pct}%` }} /></div>
+      )}
+    </>
+  );
+}
+
+function AdminCoverage({ o }: { o: Overview }) {
+  return (
+    <>
+      {o.coverage.map((c) => (
+        <section key={c.language} className="card">
+          <p className="eyebrow">{c.language.toUpperCase()} · agents scheduled, next 7 days</p>
+          <div className="cov">
+            <span />
+            {Array.from({ length: 11 }, (_, h) => <span key={h} className="tiny muted">{9 + h}</span>)}
+            {c.days.map((d) => (
+              <Fragment key={d.date}>
+                <span className="tiny">{DAYS[d.weekday - 1]}</span>
+                {d.hours.map((n, h) => <span key={h} className={`cell c${Math.min(n, 3)}`}>{n || ""}</span>)}
+              </Fragment>
+            ))}
+          </div>
+        </section>
+      ))}
+      <p className="tiny muted center">Red = nobody scheduled; leads in those hours wait for the next agent or go to on-call.</p>
+    </>
+  );
+}
+
+function AdminMoney() {
+  const [r, setR] = useState<AdminResults | null>(null);
+  useEffect(() => void api.adminResults().then((x) => setR(x.body)), []);
+  if (!r) return <p className="muted center">Loading…</p>;
+  return (
+    <section className="card">
+      <p className="eyebrow">{r.quarterLabel} · only you see amounts</p>
+      <table className="rank">
+        <thead><tr><th>Agent</th><th>Sales</th><th>Volume</th><th>Agent comm.</th></tr></thead>
+        <tbody>
+          {r.rows.map((x) => (
+            <tr key={x.name}><td>{x.name}</td><td>{x.quarter.reservations}</td><td>{eur(x.quarter.volume)}</td><td>{eur(x.quarter.estCommission)}</td></tr>
+          ))}
+          <tr className="me"><td>Total</td><td>{r.total.quarter.reservations}</td><td>{eur(r.total.quarter.volume)}</td><td>{eur(r.total.quarter.estCommission)}</td></tr>
+        </tbody>
+      </table>
+      <p className="small muted">{r.year}: {r.total.year.reservations} sales · {eur(r.total.year.volume)} · agents {eur(r.total.year.estCommission)}</p>
     </section>
   );
 }

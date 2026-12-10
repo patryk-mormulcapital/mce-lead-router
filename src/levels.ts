@@ -38,9 +38,23 @@ export const PL_DESK: DeskConfig = {
   noReservationCountFrom: "2027-01-04", // same start for all current PL agents
 };
 
-/** Monthly pool: level cap scaled by scheduled hours (weighted by when leads arrive) against a 40 h base. */
-export function monthlyPool(rule: LevelRule, weightedScheduledHours: number, baseHours = 40): number {
-  return Math.round((rule.leadsMax * Math.min(weightedScheduledHours, baseHours)) / baseHours); // never above the level cap
+/**
+ * Monthly pool inside the level range: the minimum plus a share of (max − min) for the weekly hours an agent
+ * makes available, 40 h or more = the level maximum (e.g. L1 30–50: 20 h → 40, 40 h → 50). No hours = no pool.
+ */
+export function monthlyPool(rule: LevelRule, weeklyHours: number, baseHours = 40): number {
+  if (weeklyHours <= 0) return 0;
+  return Math.round(rule.leadsMin + ((rule.leadsMax - rule.leadsMin) * Math.min(weeklyHours, baseHours)) / baseHours);
+}
+
+/** Weekly hours inside the service window (9:00–20:00) from schedule rows valid on `date`. */
+export function weeklyServiceHours(rows: { startMin: number; endMin: number; validFrom: string; validTo: string | null }[], date: string): number {
+  let min = 0;
+  for (const r of rows) {
+    if (r.validFrom > date || (r.validTo !== null && r.validTo < date)) continue;
+    min += Math.max(0, Math.min(r.endMin, 1200) - Math.max(r.startMin, 540));
+  }
+  return min / 60;
 }
 
 export interface QuarterResult {
