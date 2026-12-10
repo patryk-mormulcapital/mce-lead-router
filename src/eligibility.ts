@@ -55,3 +55,39 @@ export function candidates(agents: AgentSnapshot[], language: string, at: number
       .map((a) => ({ agentId: a.id, used: a.poolUsed, limit: a.poolLimit, lastOfferAt: a.lastOfferAt })),
   );
 }
+
+/**
+ * Earliest moment after `at` when some pilot agent speaking `language` starts a
+ * scheduled slot (absences respected; status and pauses cannot be predicted).
+ * Looks 7 days ahead. Returns null when there is none.
+ */
+export function nextSlotStart(agents: AgentSnapshot[], language: string, at: number): number | null {
+  let best: number | null = null;
+  for (let day = 0; day <= 7; day++) {
+    const probe = at + day * 86_400_000;
+    const { weekday, date } = madridClock(probe);
+    for (const a of agents) {
+      if (!a.pilot || a.status === "offline" || !a.languages.includes(language)) continue;
+      if (a.absences.some((x) => x.fromDate <= date && date <= x.toDate)) continue;
+      for (const s of a.schedule) {
+        if (s.weekday !== weekday || s.validFrom > date || (s.validTo !== null && date > s.validTo)) continue;
+        const start = madridTime(date, s.startMin);
+        if (start > at && (best === null || start < best)) best = start;
+      }
+    }
+    if (best !== null) return best;
+  }
+  return best;
+}
+
+/** Epoch ms of `minutes` after midnight on `date` (YYYY-MM-DD) in Europe/Madrid. */
+export function madridTime(date: string, minutes: number): number {
+  const guess = Date.parse(`${date}T00:00:00Z`) + minutes * 60_000;
+  // Madrid is UTC+1 or UTC+2; pick the offset whose local clock matches.
+  for (const offsetH of [1, 2]) {
+    const t = guess - offsetH * 3_600_000;
+    const c = madridClock(t);
+    if (c.date === date && c.minutes === minutes) return t;
+  }
+  return guess - 3_600_000;
+}

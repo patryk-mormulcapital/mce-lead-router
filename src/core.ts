@@ -15,9 +15,11 @@
 
 export const EXCLUSIVE_MS = 300_000; // 5 min for the agent picked by rotation (Patryk, 10.12.2026)
 export const BROADCAST_MS = 300_000; // 5 min for all other eligible agents (Patryk, 10.12.2026)
+/** A lead that arrives when nobody is scheduled waits for the next scheduled slot, but never longer than this. */
+export const MAX_QUEUE_MS = 72 * 3_600_000;
 
 export type Phase = "exclusive" | "broadcast";
-export type LeadStatus = "exclusive" | "broadcast" | "assigned" | "oncall";
+export type LeadStatus = "queued" | "exclusive" | "broadcast" | "assigned" | "oncall";
 export type OfferStatus = "pending" | "accepted" | "declined" | "expired" | "cancelled";
 export type Channel = "app" | "whatsapp" | "phone";
 
@@ -114,10 +116,35 @@ function escalate(s: LeadState, at: number, oncallId: string, reason: "no_eligib
   assign(s, oncallId, at, effects);
 }
 
+function startExclusive(s: LeadState, at: number, agentId: string, effects: Effect[]): void {
+  s.status = "exclusive";
+  const o: Offer = { id: offerId(s.leadId, "exclusive", agentId), agentId, phase: "exclusive", createdAt: at, expiresAt: at + EXCLUSIVE_MS, status: "pending" };
+  s.offers.push(o);
+  effects.push({ type: "event", name: "offer.created", key: `offer:${o.id}`, agentId });
+  effects.push({ type: "notify_offer", agentId, offerId: o.id, phase: "exclusive", expiresAt: o.expiresAt });
+  effects.push({ type: "set_alarm", at: o.expiresAt });
+}
+
+/**
+ * Nobody eligible right now: wait for the next scheduled slot (agents set their own
+ * availability in the app, weekends included); if there is none within 72 h of
+ * arrival, the on-call person gets the lead.
+ */
+function queueOrEscalate(s: LeadState, at: number, nextSlotAt: number | null | undefined, oncallId: string, effects: Effect[]): void {
+  if (nextSlotAt != null && nextSlotAt > at && nextSlotAt - s.receivedAt <= MAX_QUEUE_MS) {
+    const first = s.status !== "queued";
+    s.status = "queued";
+    if (first) effects.push({ type: "event", name: "lead.queued", key: `queued:${s.leadId}`, data: { until: nextSlotAt } });
+    effects.push({ type: "set_alarm", at: nextSlotAt });
+    return;
+  }
+  escalate(s, at, oncallId, "no_eligible_agent", effects);
+}
+
 /** A new lead arrives (from the Zap). Duplicate posts are ignored. */
 export function receive(
   prev: LeadState | null,
-  input: { leadId: string; at: number; candidates: Candidates; oncallId: string },
+  input: { leadId: string; at: number; candidates: Candidates; oncallId: string; nextSlotAt?: number | null },
 ): Result {
   if (prev) {
     const s = clone(prev);
@@ -140,22 +167,8 @@ export function receive(
   };
   const effects: Effect[] = [{ type: "event", name: "lead.received", key: `recv:${s.leadId}` }];
   const first = input.candidates[0];
-  if (!first) {
-    escalate(s, input.at, input.oncallId, "no_eligible_agent", effects);
-    return { state: s, effects };
-  }
-  const o: Offer = {
-    id: offerId(s.leadId, "exclusive", first),
-    agentId: first,
-    phase: "exclusive",
-    createdAt: input.at,
-    expiresAt: input.at + EXCLUSIVE_MS,
-    status: "pending",
-  };
-  s.offers.push(o);
-  effects.push({ type: "event", name: "offer.created", key: `offer:${o.id}`, agentId: first });
-  effects.push({ type: "notify_offer", agentId: first, offerId: o.id, phase: "exclusive", expiresAt: o.expiresAt });
-  effects.push({ type: "set_alarm", at: o.expiresAt });
+  if (first) startExclusive(s, input.at, first, effects);
+  else queueOrEscalate(s, input.at, input.nextSlotAt, input.oncallId, effects);
   return { state: s, effects };
 }
 
@@ -221,10 +234,16 @@ export function decline(
 }
 
 /** The Durable Object alarm fired. Safe to call late, early or twice. */
-export function alarm(prev: LeadState, input: { at: number; candidates: Candidates; oncallId: string }): Result {
+export function alarm(prev: LeadState, input: { at: number; candidates: Candidates; oncallId: string; nextSlotAt?: number | null }): Result {
   const s = clone(prev);
   const effects: Effect[] = [];
   if (s.status === "assigned" || s.status === "oncall") return { state: s, effects };
+  if (s.status === "queued") {
+    const first = input.candidates[0];
+    if (first) startExclusive(s, input.at, first, effects);
+    else queueOrEscalate(s, input.at, input.nextSlotAt, input.oncallId, effects);
+    return { state: s, effects };
+  }
 
   const current = s.offers.filter((o) => o.phase === s.status && o.status === "pending");
   const due = current.filter((o) => input.at >= o.expiresAt);

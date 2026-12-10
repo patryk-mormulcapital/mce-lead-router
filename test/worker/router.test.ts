@@ -142,10 +142,24 @@ describe("first scenario through the Worker", () => {
     expect((await asAgent({ email: "someone@example.com" }, `/api/offers/${newLeadId()}/accept`, {})).status).toBe(403);
   });
 
-  it("outside the schedule nobody is eligible: on-call (Patryk) gets the lead", async () => {
+  it("Saturday lead with nobody scheduled waits and is offered on Monday 10:00", async () => {
     const lead = newLeadId();
     const saturday = Date.parse("2027-01-09T11:00:00+01:00");
-    expect(await (await sendLead(lead, saturday)).json()).toEqual({ result: "oncall" });
+    expect(await (await sendLead(lead, saturday)).json()).toEqual({ result: "queued" });
+    expect(ownerCalls(lead)).toHaveLength(0);
+    expect(await offeredTo(lead)).toHaveLength(0);
+    await advance(lead, Date.parse("2027-01-11T10:00:00+01:00"));
+    const offers = await offeredTo(lead);
+    expect(offers).toHaveLength(1);
+    expect(offers[0]!.phase).toBe("exclusive");
+  });
+
+  it("nobody scheduled for more than 72 h: on-call (Patryk) gets the lead at once", async () => {
+    await env.DB.prepare(`INSERT INTO absences (agent_id, from_date, to_date, reason) VALUES (?1, '2027-02-01', '2027-02-28', 'test'), (?2, '2027-02-01', '2027-02-28', 'test')`)
+      .bind(MARIUSZ.id, DYMITR.id)
+      .run();
+    const lead = newLeadId();
+    expect(await (await sendLead(lead, Date.parse("2027-02-02T11:00:00+01:00"))).json()).toEqual({ result: "oncall" });
     expect(JSON.parse(ownerCalls(lead)[0]!.body)).toEqual({ owner_id: 30170279 });
     expect(calls.filter((c) => c.url.endsWith("/oncall"))).toHaveLength(1);
   });

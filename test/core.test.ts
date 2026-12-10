@@ -161,3 +161,33 @@ describe("escalation to on-call", () => {
     expect(ofType(r.effects, "notify_offer")).toHaveLength(0);
   });
 });
+
+describe("leads outside everyone's schedule wait for the next slot", () => {
+  const SAT = Date.parse("2027-01-09T23:30:00+01:00");
+  const MON_10 = Date.parse("2027-01-11T10:00:00+01:00");
+
+  it("queues the lead and offers it when the first slot opens", () => {
+    const r = receive(null, { leadId: LEAD, at: SAT, candidates: [], oncallId: PATRYK, nextSlotAt: MON_10 });
+    expect(r.state.status).toBe("queued");
+    expect(ofType(r.effects, "set_alarm")[0]?.at).toBe(MON_10);
+    expect(ofType(r.effects, "set_owner")).toHaveLength(0);
+    expect(accept(r.state, { agentId: MARIUSZ, at: SAT + 1, channel: "app" }).reply).toBe("no_offer");
+
+    const opened = alarm(r.state, { at: MON_10, candidates: [MARIUSZ, DYMITR], oncallId: PATRYK });
+    expect(opened.state.status).toBe("exclusive");
+    expect(ofType(opened.effects, "notify_offer").map((e) => e.agentId)).toEqual([MARIUSZ]);
+  });
+
+  it("if the slot opens but nobody is available, it waits for the next one", () => {
+    const q = receive(null, { leadId: LEAD, at: SAT, candidates: [], oncallId: PATRYK, nextSlotAt: MON_10 }).state;
+    const again = alarm(q, { at: MON_10, candidates: [], oncallId: PATRYK, nextSlotAt: MON_10 + 3_600_000 });
+    expect(again.state.status).toBe("queued");
+    expect(again.effects.filter((e) => e.type === "event")).toHaveLength(0); // "queued" logged once
+  });
+
+  it("no slot within 72 h of arrival: on-call gets it", () => {
+    const r = receive(null, { leadId: LEAD, at: SAT, candidates: [], oncallId: PATRYK, nextSlotAt: SAT + 80 * 3_600_000 });
+    expect(r.state.status).toBe("oncall");
+    expect(r.state.ownerId).toBe(PATRYK);
+  });
+});
