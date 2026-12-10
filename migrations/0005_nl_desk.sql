@@ -9,3 +9,5 @@ INSERT INTO schedules (agent_id, weekday, start_min, end_min, valid_from) SELECT
 INSERT INTO schedules (agent_id, weekday, start_min, end_min, valid_from) SELECT '34256295', 5, 540, 1200, '2026-12-10' WHERE NOT EXISTS (SELECT 1 FROM schedules WHERE agent_id = '34256295' AND weekday = 5);
 INSERT INTO schedules (agent_id, weekday, start_min, end_min, valid_from) SELECT '34256295', 6, 540, 1200, '2026-12-10' WHERE NOT EXISTS (SELECT 1 FROM schedules WHERE agent_id = '34256295' AND weekday = 6);
 INSERT INTO schedules (agent_id, weekday, start_min, end_min, valid_from) SELECT '34256295', 7, 540, 1200, '2026-12-10' WHERE NOT EXISTS (SELECT 1 FROM schedules WHERE agent_id = '34256295' AND weekday = 7);
+-- Karol starts at L1 (Patryk, 10.12.2026); same level rules as PL, but all NL leads go to him (no pool).
+INSERT OR IGNORE INTO agent_levels (agent_id, desk, level, valid_from) VALUES ('34256295', 'NL', 'L1', '2027-01-04');

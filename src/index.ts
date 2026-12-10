@@ -13,7 +13,7 @@ import type { Env } from "./env";
 import { loadAgents } from "./lead-router";
 import { pushToAgent, vapid } from "./push";
 import { cachedReservations, periods, totals, daysWithoutReservation } from "./results";
-import { PL_DESK, type Level } from "./levels";
+import { STICKY_BY_LANGUAGE, PL_DESK, type Level } from "./levels";
 
 export { LeadRouter } from "./lead-router";
 
@@ -184,11 +184,11 @@ app.get("/api/me/results", async (c) => {
   const p = periods(today);
   const list = await cachedReservations(c.env, id);
   const lv = await c.env.DB.prepare(
-    `SELECT level, valid_from FROM agent_levels WHERE agent_id = ?1 AND desk = 'PL'
+    `SELECT level, valid_from, desk FROM agent_levels WHERE agent_id = ?1
      ORDER BY CASE WHEN valid_from <= ?2 THEN 0 ELSE 1 END, valid_from DESC LIMIT 1`,
   )
     .bind(id, today)
-    .first<{ level: Level; valid_from: string }>();
+    .first<{ level: Level; valid_from: string; desk: string }>();
   const rule = lv ? PL_DESK.levels[lv.level] : null;
   return c.json({
     today,
@@ -200,7 +200,7 @@ app.get("/api/me/results", async (c) => {
           validFrom: lv.valid_from,
           minReservations: rule.minReservationsPerQuarter,
           companyNeeded: Math.ceil(rule.minReservationsPerQuarter * rule.minCompanyShare),
-          leadsPerMonth: `${rule.leadsMin}–${rule.leadsMax}`,
+          leadsPerMonth: Object.values(STICKY_BY_LANGUAGE).includes(id) ? "All NL" : `${rule.leadsMin}–${rule.leadsMax}`,
           minQualifiedRate: PL_DESK.minQualifiedRate,
           noReservation: lv.level === "L1" && today >= PL_DESK.noReservationCountFrom
             ? { days: daysWithoutReservation(list, today, PL_DESK.noReservationCountFrom), limit: PL_DESK.noReservationDaysLimit }
