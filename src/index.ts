@@ -12,6 +12,8 @@ import type { Channel } from "./core";
 import type { Env } from "./env";
 import { loadAgents } from "./lead-router";
 import { pushToAgent, vapid } from "./push";
+import { cachedReservations, periods, totals } from "./results";
+import { PL_DESK, type Level } from "./levels";
 
 export { LeadRouter } from "./lead-router";
 
@@ -172,6 +174,80 @@ app.get("/api/me/leads", async (c) => {
     .bind(c.get("agentId"), Date.now() - 14 * 86_400_000)
     .all();
   return c.json({ leads: results });
+});
+
+const madridToday = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Madrid" }).format(new Date());
+
+app.get("/api/me/results", async (c) => {
+  const id = c.get("agentId");
+  const today = madridToday();
+  const p = periods(today);
+  const list = await cachedReservations(c.env, id);
+  const lv = await c.env.DB.prepare(
+    `SELECT level, valid_from FROM agent_levels WHERE agent_id = ?1 AND desk = 'PL'
+     ORDER BY CASE WHEN valid_from <= ?2 THEN 0 ELSE 1 END, valid_from DESC LIMIT 1`,
+  )
+    .bind(id, today)
+    .first<{ level: Level; valid_from: string }>();
+  const rule = lv ? PL_DESK.levels[lv.level] : null;
+  return c.json({
+    today,
+    year: { label: today.slice(0, 4), ...totals(list, ...p.year) },
+    quarter: { label: p.quarterLabel, ...totals(list, ...p.quarter) },
+    level: lv && rule
+      ? {
+          level: lv.level,
+          validFrom: lv.valid_from,
+          minReservations: rule.minReservationsPerQuarter,
+          companyNeeded: Math.ceil(rule.minReservationsPerQuarter * rule.minCompanyShare),
+          leadsPerMonth: `${rule.leadsMin}–${rule.leadsMax}`,
+          minQualifiedRate: PL_DESK.minQualifiedRate,
+        }
+      : null,
+    // Own estimated share only; never other agents' commission.
+    showCommission: true,
+  });
+});
+
+app.get("/api/team", async (c) => {
+  const me = c.get("agentId");
+  const today = madridToday();
+  const p = periods(today);
+  const { results: agents } = await c.env.DB.prepare(`SELECT id, name FROM agents WHERE pilot = 1 AND id != ?1`).bind(c.env.ONCALL_AGENT_ID).all<{ id: string; name: string }>();
+  const lists = await Promise.all(agents.map(async (a) => ({ a, list: await cachedReservations(c.env, a.id) })));
+  const ranking = lists
+    .map(({ a, list }) => {
+      const q = totals(list, ...p.quarter);
+      const y = totals(list, ...p.year);
+      return { name: a.name, me: a.id === me, reservationsQuarter: q.reservations, volumeQuarter: q.volume, reservationsYear: y.reservations };
+    })
+    .sort((x, y) => y.reservationsQuarter - x.reservationsQuarter || y.volumeQuarter - x.volumeQuarter);
+
+  const contest = await c.env.DB.prepare(`SELECT * FROM contests WHERE active = 1 AND starts <= ?1 AND ends >= ?1 ORDER BY ends LIMIT 1`).bind(today).first<{
+    name: string; starts: string; ends: string; team_min_reservations: number | null; team_min_volume: number | null; rules: string | null;
+  }>();
+  let contestOut = null;
+  if (contest) {
+    const standings = lists
+      .map(({ a, list }) => {
+        const t = totals(list, contest.starts, contest.ends);
+        return { name: a.name, me: a.id === me, reservations: t.reservations, volume: t.volume };
+      })
+      .sort((x, y) => y.reservations - x.reservations || y.volume - x.volume);
+    contestOut = {
+      name: contest.name,
+      ends: contest.ends,
+      rules: contest.rules,
+      team: {
+        reservations: standings.reduce((s, r) => s + r.reservations, 0),
+        volume: standings.reduce((s, r) => s + r.volume, 0),
+        minReservations: contest.team_min_reservations,
+        minVolume: contest.team_min_volume,
+      },
+      standings,
+    };
+  }
+  return c.json({ quarterLabel: p.quarterLabel, ranking, contest: contestOut });
 });
 
 app.get("/api/push/key", async (c) => c.json({ publicKey: (await vapid(c.env.DB)).publicKey }));
