@@ -10,7 +10,7 @@ INSERT INTO agents (id, name, email, languages, status, pilot) VALUES
 
 INSERT INTO agent_levels (agent_id, desk, level, valid_from) VALUES
   ('33817340', 'PL', 'L2', '2027-01-04'),
-  ('35093978', 'PL', 'L1', '2027-01-04'),
+  ('35093978', 'PL', 'L2', '2027-01-04'),
   ('31328920', 'PL', 'L1', '2027-01-04');
 
 INSERT INTO pools (agent_id, month, base_limit, base_hours, computed_limit) VALUES

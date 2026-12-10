@@ -246,4 +246,14 @@ describe("first scenario through the Worker", () => {
     expect(acts[0]).toMatchObject({ subject: "Call – no answer", type: "call", done: 1, lead_id: lead, user_id: Number(agent.id) });
     expect(acts[1]).toMatchObject({ subject: "Second call attempt", type: "call", done: 0, lead_id: lead });
   });
+
+  it("NL lead: offered only to Karol; not taken -> stays with Karol, on-call alerted", async () => {
+    const lead = newLeadId();
+    await post("/webhooks/lead", { leadId: lead, source: "Meta NL", language: "nl", at: T0 }, { "x-router-secret": "test-secret" });
+    expect((await offeredTo(lead)).map((o) => o.agent_id)).toEqual(["34256295"]);
+    await advance(lead, T0 + EXCLUSIVE_MS);
+    expect(ownerCalls(lead).map((c) => JSON.parse(c.body).owner_id)).toEqual([34256295]);
+    expect(calls.filter((c) => c.url.endsWith("/oncall") && c.body.includes(lead))).toHaveLength(1);
+    expect(greetingCalls(lead)).toHaveLength(0);
+  });
 });

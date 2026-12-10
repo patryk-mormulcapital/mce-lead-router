@@ -54,6 +54,12 @@ export interface LeadState {
   callDeadline?: number;
   callConfirmed?: boolean;
   reclaimedFrom?: string[];
+  /**
+   * Single-agent desk (NL → Karol, 10.12.2026): no rotation, the lead always stays with this agent.
+   * Offers, the dialer and the 5-min call rule still apply, but misses raise an alert instead of moving the lead.
+   * The desk's own Zap already introduces the agent to the client, so no greeting or night ack from here.
+   */
+  stickyAgentId?: string;
   duplicates: number;
   rejectedAccepts: number;
 }
@@ -70,7 +76,7 @@ export type Effect =
   | { type: "trigger_greeting"; agentId: string }
   | { type: "client_ack"; nextContactAt: number }
   | { type: "check_call"; agentId: string; since: number }
-  | { type: "alert_oncall"; reason: "no_eligible_agent" | "queue_exhausted" }
+  | { type: "alert_oncall"; reason: "no_eligible_agent" | "queue_exhausted" | "sticky_not_taken" | "late_call" }
   | { type: "event"; name: string; key: string; agentId?: string; data?: Record<string, unknown> };
 
 export interface Result {
@@ -116,6 +122,7 @@ function setOwner(s: LeadState, agentId: string, effects: Effect[]): void {
 }
 
 function greet(s: LeadState, agentId: string, effects: Effect[]): void {
+  if (s.stickyAgentId) return; // the desk's Zap introduces the agent
   if (!s.greetingEmitted) {
     s.greetingEmitted = true;
     effects.push({ type: "trigger_greeting", agentId });
@@ -142,6 +149,15 @@ function assign(s: LeadState, agentId: string, at: number, effects: Effect[], re
 }
 
 function escalate(s: LeadState, at: number, oncallId: string, reason: "no_eligible_agent" | "queue_exhausted", effects: Effect[]): void {
+  if (s.stickyAgentId) {
+    // Single-agent desk: the lead stays with its agent; on-call only gets an alert.
+    s.status = "assigned";
+    effects.push({ type: "event", name: "lead.sticky_assigned", key: `sticky:${s.leadId}`, agentId: s.stickyAgentId, data: { reason } });
+    effects.push({ type: "alert_oncall", reason: "sticky_not_taken" });
+    s.callDeadline = undefined; // fresh 5 minutes to call from now
+    assign(s, s.stickyAgentId, at, effects);
+    return;
+  }
   s.status = "oncall";
   effects.push({ type: "event", name: "lead.escalated_oncall", key: `oncall:${s.leadId}`, agentId: oncallId, data: { reason } });
   effects.push({ type: "alert_oncall", reason });
@@ -169,7 +185,7 @@ function queueOrEscalate(s: LeadState, at: number, nextSlotAt: number | null | u
     const first = s.status !== "queued";
     s.status = "queued";
     if (first) effects.push({ type: "event", name: "lead.queued", key: `queued:${s.leadId}`, data: { until: nextSlotAt } });
-    if (!s.clientAckEmitted) {
+    if (!s.clientAckEmitted && !s.stickyAgentId) {
       s.clientAckEmitted = true;
       effects.push({ type: "client_ack", nextContactAt: nextSlotAt });
     }
@@ -182,7 +198,7 @@ function queueOrEscalate(s: LeadState, at: number, nextSlotAt: number | null | u
 /** A new lead arrives (from the Zap). Duplicate posts are ignored. */
 export function receive(
   prev: LeadState | null,
-  input: { leadId: string; at: number; candidates: Candidates; oncallId: string; nextSlotAt?: number | null },
+  input: { leadId: string; at: number; candidates: Candidates; oncallId: string; nextSlotAt?: number | null; stickyAgentId?: string },
 ): Result {
   if (prev) {
     const s = clone(prev);
@@ -201,6 +217,7 @@ export function receive(
     greetingEmitted: false,
     duplicates: 0,
     rejectedAccepts: 0,
+    ...(input.stickyAgentId ? { stickyAgentId: input.stickyAgentId } : {}),
   };
   const effects: Effect[] = [{ type: "event", name: "lead.received", key: `recv:${s.leadId}` }];
   const first = input.candidates[0];
@@ -340,6 +357,13 @@ export function callCheck(
   }
   if (input.at < s.callDeadline) {
     effects.push({ type: "set_alarm", at: Math.min(input.at + CALL_CHECK_EVERY_MS, s.callDeadline) });
+    return { state: s, effects };
+  }
+  if (s.stickyAgentId) {
+    // Single-agent desk: never moved; on-call is alerted and checks stop.
+    effects.push({ type: "event", name: "call.late", key: `late:${s.leadId}`, agentId: s.ownerId });
+    effects.push({ type: "alert_oncall", reason: "late_call" });
+    s.callDeadline = undefined;
     return { state: s, effects };
   }
   const from = s.ownerId;

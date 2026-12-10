@@ -20,7 +20,7 @@ beforeAll(async () => {
     env.DB.prepare(`INSERT OR IGNORE INTO agents (id, name, email, languages, status, pilot) VALUES ('35093978','Mariusz',?1,'["pl"]','available',1)`).bind(MARIUSZ),
     env.DB.prepare(`INSERT OR IGNORE INTO agents (id, name, email, languages, status, pilot) VALUES ('33817340','Dymitr','dymitr@mormulcapital.com','["pl"]','available',1)`),
     env.DB.prepare(`INSERT OR IGNORE INTO agents (id, name, email, languages, status, pilot) VALUES ('30170279','Patryk','patryk@mormulcapital.com','["pl"]','available',1)`),
-    env.DB.prepare(`INSERT OR IGNORE INTO agent_levels (agent_id, desk, level, valid_from) VALUES ('35093978','PL','L1','2027-01-04')`),
+    env.DB.prepare(`INSERT OR IGNORE INTO agent_levels (agent_id, desk, level, valid_from) VALUES ('35093978','PL','L2','2027-01-04')`),
     env.DB.prepare(`DELETE FROM stats_cache`),
   ]);
 });
@@ -45,7 +45,7 @@ describe("results and team", () => {
     const r = (await (await get("/api/me/results")).json()) as Record<string, any>;
     if (r.today < "2026-10-01" || r.today > "2026-12-31") return; // figures below are for Q4 2026
     expect(r.quarter).toMatchObject({ reservations: 2, companyReservations: 1, volume: 600_000, volumeMissing: 1, estCommission: 21_000, exactCount: 1 });
-    expect(r.level).toMatchObject({ level: "L1", minReservations: 1, companyNeeded: 0 });
+    expect(r.level).toMatchObject({ level: "L2", minReservations: 3, companyNeeded: 2 });
   });
 
   it("team ranking has no on-call owner and no commission", async () => {
