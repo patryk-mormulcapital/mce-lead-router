@@ -28,12 +28,12 @@ const put = (email: string, path: string, body: unknown) =>
 
 describe("pools", () => {
   const jan = Date.parse("2027-01-11T10:30:00+01:00");
-  it("automatic: L1 30–50 scaled by weekly hours (20 h -> 40); no level -> last pool set by hand", async () => {
+  it("automatic: L1 30–50 scaled by weekly hours (20 h -> 40); Patryk only with a pool set by hand for that month", async () => {
     const agents = await loadAgents(env.DB, jan);
     expect(agents.find((a) => a.id === "31328920")?.poolLimit).toBe(40);
     expect(agents.find((a) => a.id === "30170279")?.poolLimit).toBe(25);
     const feb = await loadAgents(env.DB, Date.parse("2027-02-10T10:30:00+01:00"));
-    expect(feb.find((a) => a.id === "30170279")?.poolLimit).toBe(25);
+    expect(feb.find((a) => a.id === "30170279")?.poolLimit).toBe(0);
   });
 
   it("admin can set a pool by hand and go back to automatic", async () => {

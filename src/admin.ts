@@ -10,7 +10,7 @@ import { STICKY_BY_LANGUAGE } from "./levels";
 import { cachedReservations, periods, totals } from "./results";
 
 const DAY = 86_400_000;
-const EXCEPTION_TYPES = ["lead.escalated_oncall", "lead.reclaimed_no_call", "call.late", "lead.sticky_assigned", "offer.accept_rejected"];
+const EXCEPTION_TYPES = ["lead.escalated_oncall", "lead.reclaimed_no_call", "call.late", "lead.sticky_assigned", "offer.accept_rejected", "lead.vip_to_oncall", "lead.vip_no_call", "lead.vip_fallback", "cron.failed"];
 const LANGS = ["pl", "nl", "ru", "uk"];
 
 export async function overview(env: Env, at = Date.now()) {
@@ -57,7 +57,8 @@ export async function overview(env: Env, at = Date.now()) {
       sticky: Object.values(STICKY_BY_LANGUAGE).includes(a.id),
       oncall: a.id === env.ONCALL_AGENT_ID,
       level: level ? { level: level.level, validFrom: level.valid_from } : null,
-      pool: { used: a.poolUsed, limit: a.poolLimit },
+      pool: { used: a.poolUsed, limit: a.poolLimit, hoursElapsed: Math.round((a.hoursElapsed ?? 0) * 10) / 10, hoursMonth: Math.round((a.hoursMonth ?? 0) * 10) / 10 },
+      blocked: a.blocked ?? [],
       month: {
         offers: mine.length,
         accepted: accepted.length,
@@ -87,6 +88,8 @@ export async function overview(env: Env, at = Date.now()) {
       callAfterSec: call ? Math.round(Number(payload(call.payload).afterMs ?? 0) / 1000) : null,
       outcome: outcome ? String(payload(outcome.payload).outcome ?? "") : null,
       reclaimed: le.filter((e) => e.type === "lead.reclaimed_no_call").map((e) => name(e.agent_id)),
+      vip: le.some((e) => e.type === "lead.vip_to_oncall"),
+      heldByOncall: l.owner_agent_id === env.ONCALL_AGENT_ID && (l.state === "assigned" || l.state === "oncall"),
     };
   });
 

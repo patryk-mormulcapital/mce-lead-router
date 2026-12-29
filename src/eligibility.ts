@@ -21,6 +21,13 @@ export interface AgentSnapshot {
   poolUsed: number;
   poolLimit: number;
   lastOfferAt?: number;
+  /** Single-agent language desk (NL Karol, UA/RU Dymitr): no pool needed. */
+  sticky?: boolean;
+  /** Scheduled service hours elapsed this month and in the whole month (for the pace ranking). */
+  hoursElapsed?: number;
+  hoursMonth?: number;
+  /** No new leads right now: deals without a next step > 7 days, missing reservation fields, or a sanction week. */
+  blocked?: string[];
 }
 
 /** Weekday (1 = Monday), minutes from midnight and YYYY-MM-DD in Europe/Madrid. */
@@ -45,6 +52,7 @@ export function isEligible(a: AgentSnapshot, language: string, at: number): bool
   if (a.pauseUntil !== null && a.pauseUntil > at) return false;
   if (!a.languages.includes(language)) return false;
   if (a.overdueLimit !== null && a.overdueCount > a.overdueLimit) return false;
+  if (a.blocked && a.blocked.length > 0) return false;
   const { weekday, minutes, date } = madridClock(at);
   if (minutes < SERVICE_START_MIN || minutes >= SERVICE_END_MIN) return false;
   if (a.absences.some((x) => x.fromDate <= date && date <= x.toDate)) return false;
@@ -57,7 +65,7 @@ export function candidates(agents: AgentSnapshot[], language: string, at: number
   return rankByPool(
     agents
       .filter((a) => isEligible(a, language, at))
-      .map((a) => ({ agentId: a.id, used: a.poolUsed, limit: a.poolLimit, lastOfferAt: a.lastOfferAt })),
+      .map((a) => ({ agentId: a.id, used: a.poolUsed, limit: a.poolLimit, lastOfferAt: a.lastOfferAt, hoursElapsed: a.hoursElapsed, hoursMonth: a.hoursMonth })),
   );
 }
 
@@ -98,4 +106,58 @@ export function madridTime(date: string, minutes: number): number {
     if (c.date === date && c.minutes === minutes) return t;
   }
   return guess - 3_600_000;
+}
+
+/** Is `at` inside the service window (9:00–20:00 Madrid)? */
+export function inServiceWindow(at: number): boolean {
+  const { minutes } = madridClock(at);
+  return minutes >= SERVICE_START_MIN && minutes < SERVICE_END_MIN;
+}
+
+/**
+ * Night leads (20:00–9:00) wait for the morning (29.12.2026): until the first slot of an agent who can take
+ * the lead that day, or until 9:00 when nobody is scheduled that day (then the on-call person gets it).
+ * Inside the service window there is no waiting: nobody available now = on-call. Returns null then.
+ */
+export function queueUntil(agents: AgentSnapshot[], language: string, at: number): number | null {
+  if (inServiceWindow(at)) return null;
+  const now = madridClock(at);
+  const day = now.minutes < SERVICE_START_MIN ? now.date : madridClock(at + 12 * 3_600_000).date;
+  const dayStart = madridTime(day, SERVICE_START_MIN);
+  const { weekday } = madridClock(dayStart);
+  let best: number | null = null;
+  for (const a of agents) {
+    if (!a.pilot || a.status === "offline" || !a.languages.includes(language) || a.poolLimit <= 0 && !a.sticky) continue;
+    if (a.absences.some((x) => x.fromDate <= day && day <= x.toDate)) continue;
+    for (const s of a.schedule) {
+      if (s.weekday !== weekday || s.validFrom > day || (s.validTo !== null && day > s.validTo)) continue;
+      const start = Math.max(s.startMin, SERVICE_START_MIN);
+      if (start >= Math.min(s.endMin, SERVICE_END_MIN)) continue;
+      const t = madridTime(day, start);
+      if (best === null || t < best) best = t;
+    }
+  }
+  return best ?? dayStart;
+}
+
+/** Scheduled service hours of one agent between two instants (absences respected), day by day. */
+export function scheduledHours(a: Pick<AgentSnapshot, "schedule" | "absences">, from: number, to: number): number {
+  if (to <= from) return 0;
+  let min = 0;
+  const last = madridClock(to).date;
+  for (let date = madridClock(from).date; date <= last; date = nextDate(date)) {
+    if (a.absences.some((x) => x.fromDate <= date && date <= x.toDate)) continue;
+    const weekday = ((new Date(`${date}T12:00:00Z`).getUTCDay() + 6) % 7) + 1;
+    for (const s of a.schedule) {
+      if (s.weekday !== weekday || s.validFrom > date || (s.validTo !== null && date > s.validTo)) continue;
+      const lo = Math.max(madridTime(date, Math.max(s.startMin, SERVICE_START_MIN)), from);
+      const hi = Math.min(madridTime(date, Math.min(s.endMin, SERVICE_END_MIN)), to);
+      if (hi > lo) min += (hi - lo) / 60_000;
+    }
+  }
+  return min / 60;
+}
+
+export function nextDate(date: string, days = 1): string {
+  return new Date(Date.parse(`${date}T12:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
 }

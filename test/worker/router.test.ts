@@ -5,6 +5,7 @@
 import { env, fetchMock, SELF } from "cloudflare:test";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { BROADCAST_MS, EXCLUSIVE_MS } from "../../src/core";
+import { loadAgents } from "../../src/lead-router";
 
 const MARIUSZ = { id: "35093978", email: "mariusz@mormulcapital.com" };
 const DYMITR = { id: "33817340", email: "dymitr@mormulcapital.com" };
@@ -36,13 +37,14 @@ const post = (path: string, body: unknown, headers: Record<string, string> = {})
 const sendLead = (leadId: string, at = T0) => post("/webhooks/lead", { leadId, source: "Poradnik", language: "pl", at }, { "x-router-secret": "test-secret" });
 const asAgent = (agent: { email: string }, path: string, body: unknown) => post(path, body, { "cf-access-authenticated-user-email": agent.email });
 const advance = (leadId: string, at: number) => env.LEAD_ROUTER.get(env.LEAD_ROUTER.idFromName(leadId)).advanceTo(at);
-const ownerCalls = (leadId: string) => calls.filter((c) => c.url.includes(`/leads/${leadId}`));
+const ownerCalls = (leadId: string) => calls.filter((c) => c.url.includes(`/leads/${leadId}`) && c.body.includes("owner_id"));
 const greetingCalls = (leadId: string) => calls.filter((c) => c.url.endsWith("/greeting") && c.body.includes(leadId));
 
 beforeAll(async () => {
   await env.DB.batch([
     env.DB.prepare(`INSERT INTO agents (id, name, email, languages, status, pilot) VALUES (?1, 'Mariusz', ?2, '["pl"]', 'available', 1)`).bind(MARIUSZ.id, MARIUSZ.email),
     env.DB.prepare(`INSERT INTO agents (id, name, email, languages, status, pilot) VALUES (?1, 'Dymitr', ?2, '["pl"]', 'available', 1)`).bind(DYMITR.id, DYMITR.email),
+    env.DB.prepare(`INSERT OR IGNORE INTO agents (id, name, email, languages, status, pilot, role) VALUES ('30170279', 'Patryk', 'patryk@mormulcapital.com', '["pl"]', 'available', 1, 'admin')`),
     ...[MARIUSZ.id, DYMITR.id].flatMap((id) =>
       [1, 2, 3, 4, 5].map((d) => env.DB.prepare(`INSERT INTO schedules (agent_id, weekday, start_min, end_min, valid_from) VALUES (?1, ?2, 600, 1140, '2027-01-01')`).bind(id, d)),
     ),
@@ -153,16 +155,20 @@ describe("first scenario through the Worker", () => {
     expect((await asAgent({ email: "someone@example.com" }, `/api/offers/${newLeadId()}/accept`, {})).status).toBe(403);
   });
 
-  it("Saturday lead with nobody scheduled waits and is offered on Monday 10:00", async () => {
+  it("Saturday daytime lead with no agent working goes to on-call (Patryk) at once", async () => {
     const lead = newLeadId();
     const saturday = Date.parse("2027-01-09T11:00:00+01:00");
-    expect(await (await sendLead(lead, saturday)).json()).toEqual({ result: "queued" });
-    expect(ownerCalls(lead)).toHaveLength(0);
+    expect(await (await sendLead(lead, saturday)).json()).toEqual({ result: "oncall" });
+    expect(ownerCalls(lead).map((c) => JSON.parse(c.body).owner_id)).toEqual([30170279]);
     expect(await offeredTo(lead)).toHaveLength(0);
-    await advance(lead, Date.parse("2027-01-11T10:00:00+01:00"));
-    const offers = await offeredTo(lead);
-    expect(offers).toHaveLength(1);
-    expect(offers[0]!.phase).toBe("exclusive");
+  });
+
+  it("Saturday night lead, nobody working on Sunday: waits until 9:00 Sunday, then on-call", async () => {
+    const lead = newLeadId();
+    expect(await (await sendLead(lead, Date.parse("2027-01-09T22:00:00+01:00"))).json()).toEqual({ result: "queued" });
+    expect(calls.filter((c) => c.url.endsWith("/ack") && c.body.includes(lead))).toHaveLength(1);
+    await advance(lead, Date.parse("2027-01-10T09:00:00+01:00"));
+    expect(ownerCalls(lead).map((c) => JSON.parse(c.body).owner_id)).toEqual([30170279]);
   });
 
   it("nobody scheduled for more than 72 h: on-call (Patryk) gets the lead at once", async () => {
@@ -257,3 +263,67 @@ describe("first scenario through the Worker", () => {
     expect(greetingCalls(lead)).toHaveLength(0);
   });
 });
+
+describe("rules from 29.12.2026", () => {
+  const T1 = Date.parse("2027-01-05T11:00:00+01:00"); // Tuesday
+
+  it("budget over 1 M EUR: straight to Patryk with 15 min to call, then Dymitr", async () => {
+    const lead = newLeadId();
+    const r = await post("/webhooks/lead", { leadId: lead, source: "Poradnik", language: "pl", budgetMax: 1_500_000, at: T1 }, { "x-router-secret": "test-secret" });
+    expect(await r.json()).toEqual({ result: "vip" });
+    expect(await offeredTo(lead)).toHaveLength(0);
+    expect(ownerCalls(lead).map((c) => JSON.parse(c.body).owner_id)).toEqual([30170279]);
+    await advance(lead, T1 + 10 * 60_000);
+    expect(ownerCalls(lead)).toHaveLength(1); // still Patryk
+    await advance(lead, T1 + 15 * 60_000);
+    expect(ownerCalls(lead).map((c) => JSON.parse(c.body).owner_id)).toEqual([30170279, Number(DYMITR.id)]);
+    // Dymitr late: alert only, the lead stays with him.
+    await advance(lead, T1 + 21 * 60_000);
+    expect(ownerCalls(lead)).toHaveLength(2);
+  });
+
+  it("budget over 1 M EUR: Patryk calls in time and keeps the lead", async () => {
+    const lead = newLeadId();
+    await post("/webhooks/lead", { leadId: lead, language: "pl", budgetMax: 2_000_000, at: T1 }, { "x-router-secret": "test-secret" });
+    expect((await asAgent({ email: "patryk@mormulcapital.com" }, `/api/leads/${lead}/call`, { at: T1 + 3 * 60_000 })).status).toBe(200);
+    await advance(lead, T1 + 16 * 60_000);
+    expect(ownerCalls(lead).map((c) => JSON.parse(c.body).owner_id)).toEqual([30170279]);
+    expect(greetingCalls(lead)).toHaveLength(1);
+  });
+
+  it("budget exactly 1 M EUR goes through the normal rotation", async () => {
+    const lead = newLeadId();
+    const r = await post("/webhooks/lead", { leadId: lead, language: "pl", budgetMax: 1_000_000, at: T1 }, { "x-router-secret": "test-secret" });
+    expect(await r.json()).toEqual({ result: "offered" });
+  });
+
+  it("a lead taken back for no call counts to the pool of the agent who did not call", async () => {
+    const at = T1 + 60 * 60_000;
+    const used = async (id: string, t: number) => (await loadAgents(env.DB, t)).find((a) => a.id === id)!.poolUsed;
+    const before = { m: await used(MARIUSZ.id, at), d: await used(DYMITR.id, at) };
+    const lead = newLeadId();
+    await sendLead(lead, at);
+    const first = (await offeredTo(lead))[0]!;
+    const agent = first.agent_id === MARIUSZ.id ? MARIUSZ : DYMITR;
+    const other = agent === MARIUSZ ? DYMITR : MARIUSZ;
+    await asAgent(agent, `/api/offers/${lead}/accept`, { at: at + 60_000 });
+    await advance(lead, at + 6 * 60_000); // no Call in 5 min -> taken back, offered to the other agent
+    await asAgent(other, `/api/offers/${lead}/accept`, { at: at + 7 * 60_000 });
+    const t = at + 8 * 60_000;
+    expect(await used(agent.id, t)).toBe((agent === MARIUSZ ? before.m : before.d) + 1);
+    expect(await used(other.id, t)).toBe((other === MARIUSZ ? before.m : before.d) + 1);
+  });
+
+  it("agent blocked by a fresh Pipedrive check gets no offers", async () => {
+    const at = T1 + 3 * 3_600_000;
+    await env.DB.prepare(`INSERT INTO agent_checks (agent_id, checked_at, no_step_deals, missing_res_fields) VALUES (?1, ?2, 1, 0)
+      ON CONFLICT(agent_id) DO UPDATE SET checked_at = ?2, no_step_deals = 1`).bind(MARIUSZ.id, at - 1000).run();
+    for (let i = 0; i < 3; i++) {
+      const lead = newLeadId();
+      await sendLead(lead, at + i * 1000);
+      expect((await offeredTo(lead)).map((o) => o.agent_id)).toEqual([DYMITR.id]);
+    }
+    await env.DB.prepare(`DELETE FROM agent_checks`).run();
+  });
+});
+

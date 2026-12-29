@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { api, pipedriveLeadUrl, type AdminResults, type Me, type MyLead, type Offer, type Overview, type Results, type Team } from "./api";
+import { api, pipedriveLeadUrl, refUrl, type AdminResults, type Me, type MyLead, type Offer, type Overview, type RatingPoint, type Ratings, type Results, type Review, type Team } from "./api";
 
 type Tab = "home" | "results" | "team" | "schedule" | "admin";
 const TAB_LABEL: Record<Tab, string> = { home: "Status", results: "Results", team: "Team", schedule: "Schedule", admin: "Admin" };
@@ -44,8 +44,10 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [offers, setOffers] = useState<Offer[]>([]);
   const [leads, setLeads] = useState<MyLead[]>([]);
-  const [tab, setTab] = useState<Tab>(new URLSearchParams(location.search).get("tab") === "admin" ? "admin" : "home");
-  const [taken, setTaken] = useState<{ id: string; fresh: boolean } | null>(null);
+  const params = new URLSearchParams(location.search);
+  const [tab, setTab] = useState<Tab>((["admin", "results", "schedule", "team"].includes(params.get("tab") ?? "") ? params.get("tab") : "home") as Tab);
+  // A push "lead assigned to you" opens the lead straight away (?lead=<id>).
+  const [taken, setTaken] = useState<{ id: string; fresh: boolean } | null>(params.get("lead") ? { id: params.get("lead")!, fresh: false } : null);
   const seenOffer = useRef<string | null>(null);
 
   const refresh = useCallback(async () => {
@@ -255,7 +257,9 @@ function Home({ me, leads, onChange, onOpen }: { me: Me; leads: MyLead[]; onChan
     onChange();
   };
   const pct = me.pool.limit ? Math.min(100, Math.round((me.pool.used / me.pool.limit) * 100)) : 0;
+  const expected = me.pool.hoursMonth > 0 ? Math.round((me.pool.limit * me.pool.hoursElapsed) / me.pool.hoursMonth) : 0;
   const state = offline ? "off" : paused ? "paused" : "on";
+  const poolCut = me.sanctions.find((x) => x.kind === "pool_cut");
   return (
     <>
       <p className="greeting">Hello, {me.agent.name}</p>
@@ -278,16 +282,24 @@ function Home({ me, leads, onChange, onOpen }: { me: Me; leads: MyLead[]; onChan
           <button className="btn primary" onClick={() => set({ status: "available" })}>Resume</button>
         )}
       </section>
-      <section className="card">
-        <div className="split">
-          <div>
-            <p className="eyebrow">Pool this month</p>
-            <p className="kpi">{me.pool.used}<span className="muted"> / {me.pool.limit}</span></p>
+      {me.blocked.length > 0 && <Blocked me={me} />}
+      {me.pool.limit > 0 || !me.pool.sticky ? (
+        <section className="card">
+          <div className="split">
+            <div>
+              <p className="eyebrow">Pool this month</p>
+              <p className="kpi">{me.pool.used}<span className="muted"> / {me.pool.limit}</span></p>
+            </div>
+            <span className="pill">{pct}%</span>
           </div>
-          <span className="pill">{pct}%</span>
-        </div>
-        <div className="bar"><div style={{ width: `${pct}%` }} /></div>
-      </section>
+          <div className="bar"><div style={{ width: `${pct}%` }} /></div>
+          {me.pool.limit > 0 && <p className="tiny muted">By your hours so far: about {expected} leads. The next lead goes to whoever is furthest behind their hours.</p>}
+          {me.pool.limit === 0 && <p className="tiny muted">No pool: set at least 20 hours a week (9:00–20:00) in Schedule.</p>}
+          {poolCut && <p className="tiny warn">Pool −20% until {poolCut.to_date} ({poolCut.note}).</p>}
+        </section>
+      ) : null}
+      <RatingCard me={me} />
+      {me.bonus.length > 0 && <BonusCard me={me} />}
       <Notifications />
       <section className="card">
         <p className="eyebrow">My leads · 14 days</p>
@@ -300,6 +312,93 @@ function Home({ me, leads, onChange, onOpen }: { me: Me; leads: MyLead[]; onChan
         ))}
       </section>
     </>
+  );
+}
+
+const BLOCK_TEXT: Record<string, string> = {
+  deals_without_next_step: "Deals without a next step for more than 7 days",
+  reservation_fields: "Deals from Reservation with incomplete transaction fields",
+  sanction_week: "A week without new leads (3rd rating in a row not green)",
+};
+const COLOR_TEXT: Record<string, string> = { green: "Green", yellow: "Yellow", red: "Red" };
+const dmy = (d: string) => new Date(`${d}T12:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+
+function Blocked({ me }: { me: Me }) {
+  const deals = [...(me.blockDetails.noStepDeals ?? []), ...(me.blockDetails.reservationFieldsMissing ?? [])];
+  const week = me.sanctions.find((x) => x.kind === "no_leads");
+  return (
+    <section className="card alert">
+      <p className="eyebrow">No new leads right now</p>
+      <ul className="checks">
+        {me.blocked.map((b) => <li key={b}>{BLOCK_TEXT[b] ?? b}{b === "sanction_week" && week ? ` – until ${dmy(week.to_date)}` : ""}</li>)}
+      </ul>
+      {deals.length > 0 && (
+        <>
+          <p className="small">Fix these in Pipedrive and leads start again (checked about every hour):</p>
+          <div className="chips">
+            {[...new Set(deals)].map((d) => <a key={d} className="chip dark" href={refUrl("deal", d)} target="_blank" rel="noreferrer">Deal {d}</a>)}
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+function PointList({ points }: { points: RatingPoint[] }) {
+  return (
+    <ul className="points">
+      {points.map((p) => (
+        <li key={p.n} className={p.ok ? "ok" : "bad"}>
+          <span className="mark">{p.ok ? "✓" : "✗"}</span>
+          <span className="what">{p.label}<span className="tiny muted"> · norm {p.norm}</span></span>
+          <span className="val">{p.value}</span>
+          {!p.ok && p.refs && p.refs.length > 0 && (
+            <span className="refs">
+              {p.refs.slice(0, 8).map((r) => <a key={String(r)} href={refUrl(p.key, r)} target="_blank" rel="noreferrer">{String(r).startsWith("lead:") ? "lead" : String(r).replace(/^deal:/, "")}</a>)}
+              {p.refs.length > 8 && <span className="tiny muted"> +{p.refs.length - 8}</span>}
+            </span>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function RatingCard({ me }: { me: Me }) {
+  const live = me.live;
+  if (!live?.points && !me.lastRating) return null;
+  return (
+    <section className="card">
+      <div className="split">
+        <p className="eyebrow">Rating{live?.period ? ` · ${dmy(live.period.start)} – ${dmy(live.period.end)}` : ""}</p>
+        {live?.score && <span className={`rating ${live.score.color}`}>{live.score.met}/{live.score.of} so far</span>}
+      </div>
+      {me.lastRating && <p className="small muted">Last rating ({dmy(me.lastRating.period_start)} – {dmy(me.lastRating.period_end)}): <span className={`rating ${me.lastRating.color}`}>{COLOR_TEXT[me.lastRating.color] ?? me.lastRating.color}</span></p>}
+      {live?.points && <PointList points={live.points} />}
+      <p className="tiny muted">Point 11 (Paulina checks 3 random lost or archived cases for a real reason) is added at the end. Green from 90%, yellow 75–89%, red below 75%. Updated {live ? new Date(live.checkedAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) : "–"}.</p>
+    </section>
+  );
+}
+
+function BonusCard({ me }: { me: Me }) {
+  const now = useNow(60_000);
+  return (
+    <section className="card">
+      <p className="eyebrow">Bonus · company database contacts</p>
+      <p className="small muted">Call each within 7 days and get a result within 14 days, or the contact goes back to the base. Say where we have the number from and note whether the client agrees to further contact.</p>
+      {me.bonus.map((b) => {
+        const first = b.assigned_at + 7 * 86_400_000;
+        const result = b.assigned_at + 14 * 86_400_000;
+        const dl = b.first_attempt_at ? result : first;
+        const days = Math.max(0, Math.ceil((dl - now) / 86_400_000));
+        return (
+          <a key={b.lead_id} className="listitem" href={pipedriveLeadUrl(b.lead_id)} target="_blank" rel="noreferrer">
+            <span>{b.first_attempt_at ? "Called – result due" : "First call due"}</span>
+            <span className={days <= 2 ? "warn" : "muted"}>{days} day(s) ›</span>
+          </a>
+        );
+      })}
+    </section>
   );
 }
 
@@ -342,15 +441,22 @@ function ResultsView() {
         <section className="card">
           <p className="eyebrow">My level {upcoming ? `· from ${new Date(lv.validFrom).toLocaleDateString("en-GB", { day: "numeric", month: "short" })}` : ""}</p>
           <ul className="checks">
-            <li>{lv.leadsPerMonth} company leads per month</li>
-            <li>At least {lv.minReservations} sale(s) per quarter{lv.companyNeeded ? `, ${lv.companyNeeded} of them from company leads` : ""}</li>
-            <li>At least {Math.round(lv.minQualifiedRate * 100)}% of leads to Qualified</li>
-            <li>Call every lead right after taking it (night leads: within 30 min from 9:00)</li>
-            <li>No deal without a next step for more than 7 days</li>
+            <li>{lv.leadsPerMonth} company leads per month (full pool at 40 h a week, at least 20 h)</li>
+            <li>Target: {lv.minReservations} reservation(s) per quarter{lv.companyNeeded ? `, ${lv.companyNeeded} of them from company leads` : ""} (signed reservation agreement)</li>
+            <li>Take a lead within 5 min and tap Call within 5 min</li>
+            <li>Rating every 2 weeks: green from 90%</li>
+            <li>Next level: its full target in a quarter and every rating green</li>
+            <li>Target missed: one level down at the end of the quarter</li>
           </ul>
+          {r.ratings.length > 0 && (
+            <div className="chips" style={{ marginTop: 8 }}>
+              {r.ratings.map((x) => <span key={x.period_start} className={`rating ${x.status === "final" ? x.color : ""}`}>{dmy(x.period_start)}: {x.status === "final" ? COLOR_TEXT[x.color ?? ""] : "checking"}</span>)}
+            </div>
+          )}
           {lv.noReservation && (
             <p className="small muted">Days since last sale: <strong>{lv.noReservation.days}</strong> / {lv.noReservation.limit}</p>
           )}
+          {!r.prizeEligible && <p className="small warn">A rating this quarter was not green, so contest prizes are not available this quarter.</p>}
           <p className="tiny muted">Estimated commission = 40% of the MCE commission for company leads, 60% for your own clients. It is replaced by the exact amount once it is entered after the reservation.</p>
         </section>
       )}
@@ -408,6 +514,10 @@ function TeamView() {
   );
 }
 
+function weeklyHours(slots: { start: string; end: string }[]): number {
+  return slots.reduce((h, s) => h + Math.max(0, Math.min(s.end === "23:59" ? 1440 : toMin(s.end), 1200) - Math.max(toMin(s.start), 540)) / 60, 0);
+}
+
 function Schedule({ me, onChange }: { me: Me; onChange: () => void }) {
   const [slots, setSlots] = useState(me.schedule.map((s) => ({ weekday: s.weekday, start: hhmm(s.start_min), end: hhmm(s.end_min) })));
   const [saved, setSaved] = useState(false);
@@ -422,7 +532,9 @@ function Schedule({ me, onChange }: { me: Me; onChange: () => void }) {
     <>
       <section className="card">
         <p className="eyebrow">Weekly availability</p>
-        <p className="small muted">Leads are offered 9:00–20:00 every day, only inside the hours you set here.</p>
+        <p className="small muted">Leads are offered 9:00–20:00 every day, only inside the hours you set here. Weekend hours count like any other. At least 20 h a week for a pool; 40 h = full pool.</p>
+        <p className="small">{me.scheduleFrom ? `New schedule from ${dmy(me.scheduleFrom)}.` : ""} Changes apply from {dmy(me.scheduleChangeFrom)} (at least 24 h ahead). For a sudden absence use Days off or pause on the Status tab.</p>
+        <p className="small muted">This schedule: <strong>{Math.round(weeklyHours(slots) * 10) / 10} h</strong> a week inside 9:00–20:00.</p>
         {DAYS.map((d, i) => {
           const day = i + 1;
           const mine = slots.map((s, idx) => ({ ...s, idx })).filter((s) => s.weekday === day);
@@ -445,7 +557,18 @@ function Schedule({ me, onChange }: { me: Me; onChange: () => void }) {
           );
         })}
         <button className="btn primary" onClick={save}>Save schedule</button>
-        {saved && <p className="small muted">Saved. Changes apply from today.</p>}
+        {saved && <p className="small muted">Saved.</p>}
+      </section>
+      <section className="card">
+        <p className="eyebrow">Next week · from {dmy(me.nextWeek.start)}</p>
+        {me.nextWeek.confirmed ? (
+          <p className="small">✓ Confirmed. You can still change hours at least 24 h ahead.</p>
+        ) : (
+          <>
+            <p className="small">Check your hours and confirm next week by Friday 18:00.</p>
+            <button className="btn" onClick={async () => { await api.confirmWeek(); onChange(); }}>Confirm next week</button>
+          </>
+        )}
       </section>
       <section className="card">
         <p className="eyebrow">Days off</p>
@@ -536,13 +659,17 @@ function Notifications() {
 
 // ---- Admin / coordinator panel ----------------------------------------------------
 
-type AdminSection = "today" | "agents" | "coverage" | "money";
+type AdminSection = "today" | "agents" | "ratings" | "review" | "coverage" | "money";
 const EXC: Record<string, string> = {
   "lead.escalated_oncall": "Lead went to on-call",
   "lead.reclaimed_no_call": "No call in time – lead moved on",
   "call.late": "No call in 5 min (lead kept)",
   "lead.sticky_assigned": "Not taken in time (lead kept)",
   "offer.accept_rejected": "Late or double accept rejected",
+  "lead.vip_to_oncall": "Lead over 1 M EUR – to you (15 min)",
+  "lead.vip_no_call": "Lead over 1 M EUR – no call in 15 min",
+  "lead.vip_fallback": "Lead over 1 M EUR – passed to fallback agent",
+  "cron.failed": "Scheduled check failed (Pipedrive?)",
 };
 const STATE: Record<string, string> = { queued: "Waiting for 9:00", exclusive: "Offered", broadcast: "Open to all", assigned: "Assigned", oncall: "On-call" };
 const OUTCOME: Record<string, string> = { answered: "answered", no_answer: "no answer", wrong_number: "wrong no." };
@@ -559,7 +686,7 @@ function AdminView({ admin }: { admin: boolean }) {
     return () => clearInterval(t);
   }, [load]);
   if (!o) return <p className="muted center">Loading panel…</p>;
-  const sections: AdminSection[] = ["today", "agents", "coverage", "money"];
+  const sections: AdminSection[] = admin ? ["today", "agents", "ratings", "review", "coverage", "money"] : ["today", "agents", "ratings", "coverage", "money"];
   const live = o.agents.filter((a) => a.availableNow).length;
   return (
     <>
@@ -571,12 +698,14 @@ function AdminView({ admin }: { admin: boolean }) {
           <div><p className="kpi gold-text">{o.exceptions.filter((e) => e.at >= o.now - 86_400_000).length}</p><p className="small light">alerts 24 h</p></div>
         </div>
       </section>
-      <div className="segmented" style={{ gridTemplateColumns: `repeat(${sections.length}, 1fr)`, marginBottom: 12 }}>
+      <div className="segmented wrap" style={{ gridTemplateColumns: `repeat(${Math.ceil(sections.length / 2)}, 1fr)`, marginBottom: 12 }}>
         {sections.map((s) => (
-          <button key={s} className={sec === s ? "on" : ""} onClick={() => setSec(s)}>{{ today: "Today", agents: "Agents", coverage: "Coverage", money: "Results" }[s]}</button>
+          <button key={s} className={sec === s ? "on" : ""} onClick={() => setSec(s)}>{{ today: "Today", agents: "Agents", ratings: "Ratings", review: "Quarter", coverage: "Coverage", money: "Results" }[s]}</button>
         ))}
       </div>
-      {sec === "today" && <AdminToday o={o} />}
+      {sec === "today" && <AdminToday o={o} admin={admin} onChange={load} />}
+      {sec === "ratings" && <AdminRatings admin={admin} />}
+      {sec === "review" && <AdminReview />}
       {sec === "agents" && <AdminAgents o={o} admin={admin} onChange={load} />}
       {sec === "coverage" && <AdminCoverage o={o} />}
       {sec === "money" && <AdminMoney />}
@@ -584,14 +713,14 @@ function AdminView({ admin }: { admin: boolean }) {
   );
 }
 
-function AdminToday({ o }: { o: Overview }) {
+function AdminToday({ o, admin, onChange }: { o: Overview; admin: boolean; onChange: () => void }) {
   return (
     <>
       <section className="card">
         <p className="eyebrow">Alerts · 7 days</p>
         {o.exceptions.length === 0 && <p className="small muted">Nothing to check.</p>}
         {o.exceptions.slice(0, 30).map((e, i) => (
-          <a key={i} className="listitem" href={pipedriveLeadUrl(e.leadId)} target="_blank" rel="noreferrer">
+          <a key={i} className="listitem" href={e.leadId ? pipedriveLeadUrl(e.leadId) : undefined} target="_blank" rel="noreferrer">
             <span><strong>{EXC[e.type] ?? e.type}</strong>{e.agent ? ` · ${e.agent}` : ""}</span>
             <span className="muted">{dm(e.at)} {hm(e.at)}</span>
           </a>
@@ -611,13 +740,143 @@ function AdminToday({ o }: { o: Overview }) {
                 {l.callAfterSec !== null ? ` · call after ${Math.max(1, Math.round(l.callAfterSec / 60))} min` : l.state === "assigned" ? " · no call yet" : ""}
                 {l.outcome ? ` · ${OUTCOME[l.outcome] ?? l.outcome}` : ""}
                 {l.reclaimed.length ? ` · moved from ${l.reclaimed.join(", ")}` : ""}
+                {l.vip ? " · over 1 M EUR" : ""}
               </span>
+              {admin && l.heldByOncall && <HeldLead id={l.id} o={o} onChange={onChange} />}
             </span>
             <span className="muted">{dm(l.receivedAt)} ›</span>
           </a>
         ))}
       </section>
     </>
+  );
+}
+
+/** A lead Patryk holds (on-call / over 1 M EUR): back to the queue or to a chosen agent. */
+function HeldLead({ id, o, onChange }: { id: string; o: Overview; onChange: () => void }) {
+  const [to, setTo] = useState("");
+  const [msg, setMsg] = useState<string | null>(null);
+  const stop = (e: { preventDefault: () => void; stopPropagation: () => void }) => { e.preventDefault(); e.stopPropagation(); };
+  const agents = o.agents.filter((a) => !a.oncall);
+  return (
+    <span className="held" onClick={stop}>
+      <button className="link" onClick={async (e) => { stop(e); const r = await api.release(id); setMsg(r.status === 200 ? "Back in the queue" : "Nobody available now"); onChange(); }}>To queue</button>
+      <select value={to} onChange={(e) => setTo(e.target.value)} onClick={stop}>
+        <option value="">Give to…</option>
+        {agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+      </select>
+      {to && <button className="link" onClick={async (e) => { stop(e); const r = await api.assign(id, to); setMsg(r.status === 200 ? "Assigned" : "Not possible"); onChange(); }}>Give</button>}
+      {msg && <span className="tiny muted"> {msg}</span>}
+    </span>
+  );
+}
+
+function AdminRatings({ admin }: { admin: boolean }) {
+  const [r, setR] = useState<Ratings | null>(null);
+  const [period, setPeriod] = useState<string | undefined>(undefined);
+  const [open, setOpen] = useState<string | null>(null);
+  const load = useCallback(() => void api.ratings(period).then((x) => setR(x.body)), [period]);
+  useEffect(load, [load]);
+  if (!r) return <p className="muted center">Loading…</p>;
+  return (
+    <>
+      <section className="card">
+        <div className="split">
+          <p className="eyebrow">Ratings{r.period ? ` · ${dmy(r.period)}` : ""}</p>
+          {r.periods.length > 1 && (
+            <select value={r.period ?? ""} onChange={(e) => setPeriod(e.target.value)}>
+              {r.periods.map((p) => <option key={p.period_start} value={p.period_start}>{dmy(p.period_start)} – {dmy(p.period_end)}</option>)}
+            </select>
+          )}
+        </div>
+        {r.ratings.length === 0 && <p className="small muted">The first rating is computed on Monday 18 January for 4–17 January. Below: points so far.</p>}
+        {r.ratings.map((x) => {
+          const met = x.points.filter((p) => p.ok).length + (x.manual_ok === 1 ? 1 : 0);
+          const of = x.points.length + (x.manual_ok === null ? 0 : 1);
+          return (
+            <div key={x.id} className="rating-row">
+              <div className="split">
+                <button className="link" onClick={() => setOpen(open === `r${x.id}` ? null : `r${x.id}`)}><strong>{x.name}</strong></button>
+                <span className={`rating ${x.color ?? ""}`}>{COLOR_TEXT[x.color ?? ""] ?? "–"} · {met}/{of}{x.status === "final" ? "" : " · draft"}</span>
+              </div>
+              {open === `r${x.id}` && <PointList points={x.points} />}
+              {x.status === "draft" ? (
+                <div className="segmented three" style={{ marginTop: 6 }}>
+                  <button className={x.manual_ok === 1 ? "on" : ""} onClick={async () => { await api.setManual(x.id, true, ""); load(); }}>Pt 11: 3 of 3 OK</button>
+                  <button className={x.manual_ok === 0 ? "on" : ""} onClick={async () => { await api.setManual(x.id, false, ""); load(); }}>Pt 11: not OK</button>
+                  <button onClick={async () => { await api.finalize(x.id); load(); }}>Finalise</button>
+                </div>
+              ) : (
+                <p className="tiny muted">Final{x.finalized_by === "auto" ? " (automatically after 3 days)" : ""}{x.bonus_status === "done" ? " · bonus contacts given" : x.bonus_status === "none_left" ? " · no bonus contacts left" : ""}</p>
+              )}
+            </div>
+          );
+        })}
+        <p className="tiny muted">Point 11: pick 3 random lost or archived leads/deals of the agent – do all have a real reason? Finalising applies sanctions and the bonus; drafts are finalised automatically after 3 days.</p>
+      </section>
+      <section className="card">
+        <p className="eyebrow">Current period so far{r.current ? ` · ${dmy(r.current.start)} – ${dmy(r.current.end)}` : ""}</p>
+        {r.live.map((l) => (
+          <div key={l.agentId} className="rating-row">
+            <div className="split">
+              <button className="link" onClick={() => setOpen(open === `l${l.agentId}` ? null : `l${l.agentId}`)}><strong>{l.name}</strong></button>
+              {l.score && <span className={`rating ${l.score.color}`}>{l.score.met}/{l.score.of}</span>}
+            </div>
+            {open === `l${l.agentId}` && l.points && <PointList points={l.points} />}
+          </div>
+        ))}
+      </section>
+      <section className="card">
+        <p className="eyebrow">Sanctions · last 30 days</p>
+        {r.sanctions.length === 0 && <p className="small muted">None.</p>}
+        {r.sanctions.map((x) => (
+          <div key={x.id} className="listitem">
+            <span><strong>{x.name}</strong> · {x.note}<br /><span className="tiny muted">{dmy(x.from_date)} – {dmy(x.to_date)}</span></span>
+            {admin && (x.kind === "pool_cut" || x.kind === "no_leads") && <button className="link" onClick={async () => { await api.liftSanction(x.id); load(); }}>Lift</button>}
+          </div>
+        ))}
+      </section>
+      {r.bonus.length > 0 && (
+        <section className="card">
+          <p className="eyebrow">Bonus contacts</p>
+          {r.bonus.map((b) => <div key={`${b.agent_id}${b.status}`} className="listitem"><span>{b.name}</span><span className="muted">{b.n} {b.status}</span></div>)}
+        </section>
+      )}
+    </>
+  );
+}
+
+const OUTCOME_TEXT: Record<string, string> = { promote: "Promotion", stay: "Stays", demote: "One level down", end: "End of cooperation" };
+
+function AdminReview() {
+  const [r, setR] = useState<Review | null>(null);
+  const [current, setCurrent] = useState(false);
+  const [done, setDone] = useState<Record<string, boolean>>({});
+  useEffect(() => void api.review(current).then((x) => setR(x.body)), [current]);
+  if (!r) return <p className="muted center">Loading…</p>;
+  return (
+    <section className="card">
+      <div className="split">
+        <p className="eyebrow">{r.quarter} review{r.final ? "" : " · so far"}</p>
+        <button className="link" onClick={() => setCurrent(!current)}>{current ? "Last quarter" : "Current quarter"}</button>
+      </div>
+      {r.rows.map((x) => (
+        <div key={x.agentId} className="rating-row">
+          <div className="split">
+            <strong>{x.name}</strong>
+            <span className={`level ${x.to}`}>{x.from}{x.to !== x.from ? ` → ${x.to}` : ""}</span>
+          </div>
+          <p className="small">{OUTCOME_TEXT[x.outcome]} · {x.reservations} reservation(s), {x.companyReservations} from company leads · ratings: {x.ratings.length ? x.ratings.join(", ") : "none yet"}</p>
+          {x.reasons.length > 0 && <p className="tiny muted">{x.reasons.join(" · ")}</p>}
+          {x.endOfCooperationReview && <p className="tiny warn">L1 without a reservation for 90 days – your decision.</p>}
+          {r.final && x.to !== x.from && !done[x.agentId] && (
+            <button className="btn" onClick={async () => { await api.applyLevel(x.agentId, x.to, r.appliesFrom); setDone({ ...done, [x.agentId]: true }); }}>Apply {x.to} from {dmy(r.appliesFrom)}</button>
+          )}
+          {done[x.agentId] && <p className="tiny muted">Applied.</p>}
+        </div>
+      ))}
+      <p className="tiny muted">Promotion: full target of the next level + all ratings green. Missed target: one level down; on L1 or right after a drop: end of cooperation (your decision, nothing changes automatically).</p>
+    </section>
   );
 }
 
@@ -643,6 +902,8 @@ function AdminAgents({ o, admin, onChange }: { o: Overview; admin: boolean; onCh
               {a.level && <span className={`level ${a.level.level}`}>{a.level.level}</span>}
             </div>
             {!a.sticky && <PoolRow a={a} month={month} admin={admin} onChange={onChange} />}
+            {a.blocked.length > 0 && <p className="tiny warn">No new leads: {a.blocked.map((b) => BLOCK_TEXT[b] ?? b).join(" · ")}</p>}
+            {!a.sticky && a.pool.hoursMonth > 0 && <p className="tiny muted">Hours {a.pool.hoursElapsed} of {a.pool.hoursMonth} this month · on pace for about {Math.round((a.pool.limit * a.pool.hoursElapsed) / a.pool.hoursMonth)} leads by now</p>}
             <div className="stats">
               <span><b>{a.month.accepted}</b>/{a.month.offers} taken</span>
               <span><b>{a.month.declined}</b> declined</span>
@@ -654,7 +915,7 @@ function AdminAgents({ o, admin, onChange }: { o: Overview; admin: boolean; onCh
           </section>
         );
       })}
-      <p className="tiny muted center">This month. Pools: level range scaled by weekly hours 9–20 (40 h = maximum).</p>
+      <p className="tiny muted center">This month. Pools: level range scaled by weekly hours 9–20 (40 h = maximum, under 20 h = none). Leads go to whoever is furthest behind their worked hours.</p>
     </>
   );
 }

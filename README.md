@@ -2,7 +2,20 @@
 
 Offers each new Polish form lead to an available MCE agent, records who accepted it and only then sets the owner in Pipedrive. Specification: https://claude.ai/artifact/GwUYdy9kdx9K6BXijuHMqT
 
-Go-live: Monday 4.01.2027. Agents: Dymitr, Mariusz, Renata and Patryk (pool 25 + on-call). Each agent sets their own availability in the app, weekends included; a lead that arrives when nobody is scheduled waits for the next slot (max 72 h, then on-call). App address: agent.mormulcapital.com.
+Go-live: Monday 4.01.2027 (rules decided 29.12.2026). Agents: Dymitr, Mariusz, Renata on L1 (equal start), Karol (all NL leads), Dymitr also all UA/RU leads. Patryk has no pool: he is on-call and takes the overflow, leads nobody took or called, leads over 1 M EUR and leads when no agent is working. App address: agent.mormulcapital.com.
+
+## Rules in the app (29.12.2026)
+
+- Levels L1 30–50, L2 50–80, L3 80–110 leads/month; full pool at 40 h/week (9–20), none under 20 h. Targets per quarter: L1 1 reservation from a company lead, L2 3 (2 company), L3 6 (3 company). Company database (Lead source type 321) counts as company.
+- Ranking: the agent furthest behind relative to the scheduled hours elapsed this month (`src/rotation.ts`).
+- A lead taken back for no call counts to the pool of the agent who did not call (and of the next owner).
+- Budget max > 1 M EUR (Pipedrive lead field, or `budgetMax` in the webhook): straight to Patryk, 15 min to call, then `VIP_FALLBACK_AGENT_ID` (Dymitr), who keeps it. Patryk can hand a lead he holds back to the queue or to an agent (admin panel → Today).
+- Night leads (20–9) wait for the first agent slot of the next morning (9:00 if nobody that day, then on-call). Daytime with nobody working: on-call at once.
+- Schedule changes apply from the day after tomorrow (≥ 24 h); next week to be confirmed by Friday 18:00 (push 12:00 to agents, 18:00 alert to Paulina/Patryk).
+- Bi-weekly rating from 4.01.2027 (`src/rating.ts`, `src/jobs.ts`): 10 automatic points + point 11 by Paulina; green ≥ 90 %, yellow 75–89 %, red < 75 %. Drafts auto-finalised after 3 days. Sanctions: 1st yellow talk; 2nd in a row or red pool −20 % next month; 3rd week without leads; 4th review. Green → 12 company-database contacts (setting `bonus_pack_size`), 7 days to the first attempt, 14 to a result, else back to Patryk.
+- Blocks (no new leads until fixed): Purchase deals without a next step > 7 days, incomplete transaction fields from Reservation, sanction week. Checked by the cron job about every hour per agent.
+- Quarterly review (admin → Quarter): promotion = full target of the next level + all ratings green; missed target = one level down; missed on L1 or right after a drop = end of cooperation (Patryk decides).
+- Cron every 10 min (`[triggers]` in `wrangler.toml`), one unit of work per run. Needs `PIPEDRIVE_TOKEN`.
 
 ## How a lead flows
 
