@@ -13,8 +13,8 @@ const F = {
   netCommission: "084a92709299f20a0e14cf59995811f0a9bf8793",
 };
 const EXCLUDED_DEALS = new Set([25]); // deal 25 never counts to MCE results
-/** Agent's share of MCE commission by Lead source type (146 company, 147 own, 148 referral partner, 149 joint). */
-const SHARE: Record<number, number> = { 146: 0.4, 147: 0.6, 148: 0.4, 149: 0.2 };
+/** Agent's share of MCE commission by Lead source type (146 company, 147 own, 148 referral partner, 149 joint, 321 company database). */
+const SHARE: Record<number, number> = { 146: 0.4, 147: 0.6, 148: 0.4, 149: 0.2, 321: 0.4 };
 const CACHE_MS = 15 * 60_000;
 
 export interface Reservation {
@@ -54,7 +54,7 @@ export async function fetchReservations(env: Env, ownerId: string): Promise<Rese
         dealId: d.id,
         date: date.slice(0, 10),
         volume: money(cf[F.purchasePrice]),
-        company: src === 146,
+        company: src === 146 || src === 321, // company lead (forms) or company database (29.12.2026)
         estCommission: exactValue ?? (base === null ? null : Math.round(base * (SHARE[src] ?? 0.4))),
         exact: exactValue !== null,
       });

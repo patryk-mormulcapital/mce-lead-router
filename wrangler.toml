@@ -12,8 +12,13 @@ preview_urls = false
 directory = "./dist"
 not_found_handling = "single-page-application"
 
+# Scheduled jobs: ratings, Pipedrive checks (blocks), bonus contacts, Friday schedule reminders – one unit of work per run.
+[triggers]
+crons = ["*/10 * * * *"]
+
 [vars]
 ONCALL_AGENT_ID = "30170279"   # Patryk
+VIP_FALLBACK_AGENT_ID = "33817340"   # Dymitr: gets a lead over 1 M EUR when Patryk does not call in 15 min
 PIPEDRIVE_API_BASE = "https://mormulcapitalestates.pipedrive.com/api/v1"
 AGENT_COMMISSION_FIELD = "240f859d2877197c16dac263b04d4edd1fadb757" # Pipedrive deal field "Agent commission (EUR)"
 ALLOW_TEST_CLOCK = "0"

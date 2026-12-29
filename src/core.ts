@@ -23,6 +23,8 @@ export const CALL_WINDOW_MS = 30 * 60_000;
 export const CALL_CHECK_EVERY_MS = 5 * 60_000;
 /** Daytime leads: after "Take lead" the agent must tap "Call" within 5 min, or the lead moves on (Patryk, 10.12.2026). */
 export const CALL_TAP_MS = 5 * 60_000;
+/** Budget above 1 M EUR: the lead goes to Patryk first, who has 15 min to call (29.12.2026). */
+export const VIP_CALL_MS = 15 * 60_000;
 
 export type Phase = "exclusive" | "broadcast";
 export type LeadStatus = "queued" | "exclusive" | "broadcast" | "assigned" | "oncall";
@@ -60,6 +62,10 @@ export interface LeadState {
    * The desk's own Zap already introduces the agent to the client, so no greeting or night ack from here.
    */
   stickyAgentId?: string;
+  /** Owner keeps the lead even if the call is late (VIP fallback, lead assigned by Patryk): late call = alert only. */
+  keepOwner?: boolean;
+  /** Budget above 1 M EUR (29.12.2026): Patryk first, then the fallback agent if he does not call in 15 min. */
+  vip?: { phase: "oncall" | "fallback" | "released"; fallbackId?: string };
   duplicates: number;
   rejectedAccepts: number;
 }
@@ -76,17 +82,23 @@ export type Effect =
   | { type: "trigger_greeting"; agentId: string }
   | { type: "client_ack"; nextContactAt: number }
   | { type: "check_call"; agentId: string; since: number }
-  | { type: "alert_oncall"; reason: "no_eligible_agent" | "queue_exhausted" | "sticky_not_taken" | "late_call" }
+  | { type: "notify_assigned"; agentId: string; reason: "vip" | "vip_fallback" | "assigned" }
+  | { type: "alert_oncall"; reason: "no_eligible_agent" | "queue_exhausted" | "sticky_not_taken" | "late_call" | "vip_lead" | "vip_fallback" | "vip_no_call" }
   | { type: "event"; name: string; key: string; agentId?: string; data?: Record<string, unknown> };
 
 export interface Result {
   state: LeadState;
   effects: Effect[];
   /** Answer for the caller of accept / decline (shown in the app). */
-  reply?: "accepted" | "already_taken" | "offer_expired" | "no_offer" | "declined" | "ignored";
+  reply?: "accepted" | "already_taken" | "offer_expired" | "no_offer" | "declined" | "ignored" | "released" | "assigned" | "no_agent" | "not_allowed";
 }
 
-const offerId = (leadId: string, phase: Phase, agentId: string) => `${leadId}:${phase}:${agentId}`;
+/** Offer ids are unique per lead; a second offer to the same agent in the same phase gets a counter. */
+function offerId(s: LeadState, phase: Phase, agentId: string): string {
+  const base = `${s.leadId}:${phase}:${agentId}`;
+  const n = s.offers.filter((o) => o.id === base || o.id.startsWith(`${base}:`)).length;
+  return n === 0 ? base : `${base}:${n + 1}`;
+}
 
 function clone(s: LeadState): LeadState {
   return { ...s, offers: s.offers.map((o) => ({ ...o })) };
@@ -106,7 +118,7 @@ function openBroadcast(s: LeadState, at: number, candidates: Candidates, oncallI
   s.status = "broadcast";
   const expiresAt = at + BROADCAST_MS;
   for (const agentId of targets) {
-    const o: Offer = { id: offerId(s.leadId, "broadcast", agentId), agentId, phase: "broadcast", createdAt: at, expiresAt, status: "pending" };
+    const o: Offer = { id: offerId(s, "broadcast", agentId), agentId, phase: "broadcast", createdAt: at, expiresAt, status: "pending" };
     s.offers.push(o);
     effects.push({ type: "event", name: "offer.created", key: `offer:${o.id}`, agentId });
     effects.push({ type: "notify_offer", agentId, offerId: o.id, phase: "broadcast", expiresAt });
@@ -164,11 +176,26 @@ function escalate(s: LeadState, at: number, oncallId: string, reason: "no_eligib
   assign(s, oncallId, at, effects, false);
 }
 
+function assignVip(s: LeadState, at: number, oncallId: string, effects: Effect[]): void {
+  s.status = "assigned";
+  s.ownerId = oncallId;
+  s.assignedAt = at;
+  s.callDeadline = at + VIP_CALL_MS;
+  s.callConfirmed = false;
+  s.vip = { ...(s.vip ?? {}), phase: "oncall" };
+  effects.push({ type: "event", name: "lead.vip_to_oncall", key: `vip:${s.leadId}`, agentId: oncallId });
+  effects.push({ type: "clear_alarm" });
+  setOwner(s, oncallId, effects);
+  effects.push({ type: "alert_oncall", reason: "vip_lead" });
+  effects.push({ type: "notify_assigned", agentId: oncallId, reason: "vip" });
+  effects.push({ type: "set_alarm", at: Math.min(at + CALL_CHECK_EVERY_MS, s.callDeadline) });
+}
+
 function startExclusive(s: LeadState, at: number, agentId: string, effects: Effect[], callWindow = false): void {
   s.status = "exclusive";
   const expiresAt = at + (callWindow ? CALL_WINDOW_MS : EXCLUSIVE_MS);
   if (callWindow) s.callDeadline = expiresAt;
-  const o: Offer = { id: offerId(s.leadId, "exclusive", agentId), agentId, phase: "exclusive", createdAt: at, expiresAt, status: "pending" };
+  const o: Offer = { id: offerId(s, "exclusive", agentId), agentId, phase: "exclusive", createdAt: at, expiresAt, status: "pending" };
   s.offers.push(o);
   effects.push({ type: "event", name: "offer.created", key: `offer:${o.id}`, agentId });
   effects.push({ type: "notify_offer", agentId, offerId: o.id, phase: "exclusive", expiresAt: o.expiresAt });
@@ -198,7 +225,16 @@ function queueOrEscalate(s: LeadState, at: number, nextSlotAt: number | null | u
 /** A new lead arrives (from the Zap). Duplicate posts are ignored. */
 export function receive(
   prev: LeadState | null,
-  input: { leadId: string; at: number; candidates: Candidates; oncallId: string; nextSlotAt?: number | null; stickyAgentId?: string },
+  input: {
+    leadId: string;
+    at: number;
+    candidates: Candidates;
+    oncallId: string;
+    nextSlotAt?: number | null;
+    stickyAgentId?: string;
+    /** Budget above 1 M EUR in the form: Patryk first; this agent if he does not call in 15 min. */
+    vip?: { fallbackId?: string };
+  },
 ): Result {
   if (prev) {
     const s = clone(prev);
@@ -220,6 +256,13 @@ export function receive(
     ...(input.stickyAgentId ? { stickyAgentId: input.stickyAgentId } : {}),
   };
   const effects: Effect[] = [{ type: "event", name: "lead.received", key: `recv:${s.leadId}` }];
+  if (input.vip && !input.stickyAgentId) {
+    s.vip = { phase: "oncall", fallbackId: input.vip.fallbackId };
+    // Night: waits for the morning like any lead, then goes to Patryk.
+    if (input.nextSlotAt != null && input.nextSlotAt > input.at) queueOrEscalate(s, input.at, input.nextSlotAt, input.oncallId, effects);
+    else assignVip(s, input.at, input.oncallId, effects);
+    return { state: s, effects };
+  }
   const first = input.candidates[0];
   if (first) startExclusive(s, input.at, first, effects);
   else queueOrEscalate(s, input.at, input.nextSlotAt, input.oncallId, effects);
@@ -246,7 +289,9 @@ export function accept(prev: LeadState, input: { agentId: string; at: number; ch
   };
 
   if (s.status === "assigned" || s.status === "oncall") return reject("already_taken");
-  const offer = s.offers.find((o) => o.agentId === input.agentId && o.phase === s.status);
+  const offer =
+    s.offers.find((o) => o.agentId === input.agentId && o.phase === s.status && o.status === "pending") ??
+    s.offers.find((o) => o.agentId === input.agentId && o.phase === s.status);
   if (!offer) return reject("no_offer");
   if (offer.status !== "pending") return reject(offer.status === "expired" ? "offer_expired" : "no_offer");
   if (input.at >= offer.expiresAt) return reject("offer_expired");
@@ -293,6 +338,10 @@ export function alarm(prev: LeadState, input: { at: number; candidates: Candidat
   const effects: Effect[] = [];
   if (s.status === "assigned" || s.status === "oncall") return { state: s, effects };
   if (s.status === "queued") {
+    if (s.vip?.phase === "oncall") {
+      assignVip(s, input.at, input.oncallId, effects);
+      return { state: s, effects };
+    }
     const first = input.candidates[0];
     if (first) startExclusive(s, input.at, first, effects, true);
     else queueOrEscalate(s, input.at, input.nextSlotAt, input.oncallId, effects);
@@ -359,8 +408,28 @@ export function callCheck(
     effects.push({ type: "set_alarm", at: Math.min(input.at + CALL_CHECK_EVERY_MS, s.callDeadline) });
     return { state: s, effects };
   }
-  if (s.stickyAgentId) {
-    // Single-agent desk: never moved; on-call is alerted and checks stop.
+  if (s.vip?.phase === "oncall" && s.ownerId === input.oncallId) {
+    const fallback = s.vip.fallbackId;
+    effects.push({ type: "event", name: "lead.vip_no_call", key: `vipmiss:${s.leadId}`, agentId: s.ownerId });
+    if (!fallback || fallback === input.oncallId) {
+      effects.push({ type: "alert_oncall", reason: "vip_no_call" });
+      s.callDeadline = undefined;
+      return { state: s, effects };
+    }
+    s.vip = { ...s.vip, phase: "fallback" };
+    s.ownerId = fallback;
+    s.assignedAt = input.at;
+    s.callDeadline = input.at + CALL_TAP_MS;
+    s.keepOwner = true;
+    effects.push({ type: "event", name: "lead.vip_fallback", key: `vipfb:${s.leadId}`, agentId: fallback });
+    setOwner(s, fallback, effects);
+    effects.push({ type: "alert_oncall", reason: "vip_fallback" });
+    effects.push({ type: "notify_assigned", agentId: fallback, reason: "vip_fallback" });
+    effects.push({ type: "set_alarm", at: Math.min(input.at + CALL_CHECK_EVERY_MS, s.callDeadline) });
+    return { state: s, effects };
+  }
+  if (s.stickyAgentId || s.keepOwner) {
+    // Single-agent desk, VIP fallback or a lead assigned by Patryk: never moved; on-call is alerted and checks stop.
     effects.push({ type: "event", name: "call.late", key: `late:${s.leadId}`, agentId: s.ownerId });
     effects.push({ type: "alert_oncall", reason: "late_call" });
     s.callDeadline = undefined;
@@ -376,4 +445,50 @@ export function callCheck(
   setOwner(s, input.oncallId, effects); // out of the first agent's hands while the others decide
   openBroadcast(s, input.at, input.candidates, input.oncallId, effects);
   return { state: s, effects };
+}
+
+/**
+ * Patryk (on-call) hands a lead he holds back to the queue: normal rotation from now
+ * (5-min exclusive offer, broadcast, then on-call again). Only for leads he owns.
+ */
+export function release(prev: LeadState, input: { at: number; candidates: Candidates; oncallId: string }): Result {
+  const s = clone(prev);
+  const effects: Effect[] = [];
+  if ((s.status !== "assigned" && s.status !== "oncall") || s.ownerId !== input.oncallId) return { state: s, effects, reply: "not_allowed" };
+  const first = input.candidates.find((a) => a !== input.oncallId);
+  if (!first) return { state: s, effects, reply: "no_agent" };
+  effects.push({ type: "event", name: "lead.released", key: `release:${s.leadId}:${s.offers.length}`, agentId: input.oncallId });
+  s.ownerId = undefined;
+  s.assignedAt = undefined;
+  s.callDeadline = undefined;
+  s.callConfirmed = false;
+  s.keepOwner = false;
+  if (s.vip) s.vip = { ...s.vip, phase: "released" };
+  effects.push({ type: "clear_alarm" });
+  startExclusive(s, input.at, first, effects);
+  return { state: s, effects, reply: "released" };
+}
+
+/**
+ * Patryk (on-call) gives a lead he holds to a chosen agent. The agent has 5 min to tap Call;
+ * a late call only raises an alert – the lead is not taken back.
+ */
+export function assignTo(prev: LeadState, input: { at: number; agentId: string; oncallId: string }): Result {
+  const s = clone(prev);
+  const effects: Effect[] = [];
+  if (s.ownerId !== input.oncallId || (s.status !== "assigned" && s.status !== "oncall")) return { state: s, effects, reply: "not_allowed" };
+  if (input.agentId === input.oncallId) return { state: s, effects, reply: "not_allowed" };
+  s.status = "assigned";
+  s.ownerId = input.agentId;
+  s.assignedAt = input.at;
+  s.callDeadline = input.at + CALL_TAP_MS;
+  s.callConfirmed = false;
+  s.keepOwner = true;
+  if (s.vip) s.vip = { ...s.vip, phase: "released" };
+  effects.push({ type: "event", name: "lead.assigned_by_oncall", key: `assignto:${s.leadId}:${input.agentId}:${input.at}`, agentId: input.agentId });
+  effects.push({ type: "clear_alarm" });
+  setOwner(s, input.agentId, effects);
+  effects.push({ type: "notify_assigned", agentId: input.agentId, reason: "assigned" });
+  effects.push({ type: "set_alarm", at: Math.min(input.at + CALL_CHECK_EVERY_MS, s.callDeadline) });
+  return { state: s, effects, reply: "assigned" };
 }

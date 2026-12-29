@@ -45,7 +45,7 @@ describe("results and team", () => {
     const r = (await (await get("/api/me/results")).json()) as Record<string, any>;
     if (r.today < "2026-10-01" || r.today > "2026-12-31") return; // figures below are for Q4 2026
     expect(r.quarter).toMatchObject({ reservations: 2, companyReservations: 1, volume: 600_000, volumeMissing: 1, estCommission: 21_000, exactCount: 1 });
-    expect(r.level).toMatchObject({ level: "L2", minReservations: 3, companyNeeded: 2 });
+    expect(r.level).toMatchObject({ level: "L1", minReservations: 1, companyNeeded: 1 }); // equal start on L1 (29.12.2026)
   });
 
   it("team ranking has no on-call owner and no commission", async () => {

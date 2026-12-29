@@ -172,3 +172,26 @@ a.listitem { text-decoration: none; color: inherit; }
 .cov .c1 { background: rgba(201, 178, 124, 0.35); }
 .cov .c2 { background: rgba(63, 163, 90, 0.35); }
 .cov .c3 { background: rgba(63, 163, 90, 0.6); }
+
+/* Rules from 29.12.2026: blocks, rating, bonus, admin ratings */
+.warn { color: var(--red); }
+.card.alert { border: 1px solid var(--red); }
+.chips { flex-wrap: wrap; }
+.chip.dark { color: var(--text); border-color: var(--line); text-decoration: none; }
+.rating { display: inline-block; padding: 3px 10px; border-radius: 99px; font-size: 12px; font-weight: 600; background: var(--line); color: var(--text); }
+.rating.green { background: #2f7a43; color: #fff; }
+.rating.yellow { background: var(--amber); color: #1c1a10; }
+.rating.red { background: var(--red); color: #fff; }
+.points { list-style: none; margin: 10px 0 6px; padding: 0; display: grid; gap: 6px; }
+.points li { display: grid; grid-template-columns: 20px 1fr auto; gap: 4px 8px; align-items: baseline; font-size: 13px; }
+.points .mark { font-weight: 700; }
+.points .ok .mark { color: #2f7a43; }
+.points .bad .mark, .points .bad .val { color: var(--red); }
+.points .val { white-space: nowrap; font-weight: 600; }
+.points .refs { grid-column: 2 / 4; display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; }
+.points .refs a { color: var(--muted); }
+.rating-row { padding: 10px 0; border-top: 1px solid var(--line); }
+.rating-row:first-of-type { border-top: 0; }
+.segmented.wrap { grid-auto-rows: 1fr; }
+.held { display: flex; gap: 8px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
+.held select, .card select { font: inherit; font-size: 13px; padding: 4px 6px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--text); }

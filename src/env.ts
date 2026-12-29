@@ -4,6 +4,8 @@ export interface Env {
   DB: D1Database;
   LEAD_ROUTER: DurableObjectNamespace<LeadRouter>;
   ONCALL_AGENT_ID: string;
+  /** Who gets a lead over 1 M EUR when Patryk does not call within 15 min (default Dymitr). */
+  VIP_FALLBACK_AGENT_ID?: string;
   PIPEDRIVE_API_BASE: string;
   ALLOW_TEST_CLOCK: string;
   ROUTER_SECRET: string;
